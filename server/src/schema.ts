@@ -1,0 +1,40 @@
+// Drizzle schema for this space.
+//
+// signal_log: one row per distinct live BUY/SELL signal the bot emitted
+// (keyed by symbol + interval + the closed candle's open time). The outcome
+// column is filled in on a later poll once the signal's target candle has
+// closed: "win" when that candle closed in the signal direction, else "loss".
+
+import { integer, real, sqliteTable, text } from "drizzle-orm/sqlite-core";
+
+export const signalLog = sqliteTable("signal_log", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  symbol: text("symbol").notNull(),
+  interval: text("interval").notNull(),
+  candleTime: integer("candle_time").notNull(), // ms epoch, open time of the signal candle
+  direction: text("direction", { enum: ["BUY", "SELL"] }).notNull(),
+  entryPrice: real("entry_price").notNull(),
+  confidence: integer("confidence").notNull(),
+  outcome: text("outcome", { enum: ["win", "loss", "pending"] })
+    .notNull()
+    .default("pending"),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});
+
+// member_keys: har person ki apni access key (admin panel se banti hai).
+// device_id pehli kamyab login par bandh jata hai — doosra device usi key
+// se login nahi kar sakta jab tak admin device reset na kare.
+export const memberKeys = sqliteTable("member_keys", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  label: text("label").notNull(),
+  keyCode: text("key_code").notNull(),
+  status: text("status", { enum: ["active", "revoked"] }).notNull().default("active"),
+  deviceId: text("device_id"),
+  useCount: integer("use_count").notNull().default(0),
+  lastUsedAt: integer("last_used_at", { mode: "timestamp_ms" }),
+  createdAt: integer("created_at", { mode: "timestamp_ms" })
+    .notNull()
+    .$defaultFn(() => new Date()),
+});

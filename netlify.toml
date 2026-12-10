@@ -1,0 +1,18 @@
+# Netlify settings for Azan Trades Bot (free plan).
+#
+# - Build command: `npm run build` — bundles the React client into `public/`.
+# - Publish directory: `public` (the built client).
+# - Functions directory: `netlify/functions` — the bot's server actions
+#   (verifyKey, getSignal, scanPair, admin key actions) run as one
+#   Netlify Function at `/.netlify/functions/actions`.
+# - Netlify free functions have a 10-second limit; the engine's upstream
+#   fetches already time out at 8s, so slow Yahoo/Coinbase calls fail
+#   cleanly instead of hard-timing-out.
+
+[build]
+  command = "npm run build"
+  publish = "public"
+  functions = "netlify/functions"
+
+[functions]
+  node_bundler = "esbuild"

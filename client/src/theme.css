@@ -1,0 +1,112 @@
+@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap');
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+  --text-4xl: 36px;
+  --text-4xl--line-height: 40px;
+  --text-5xl: 48px;
+  --text-5xl--line-height: 52px;
+  --font-display: "Space Grotesk", system-ui, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+/* Dark + gold trading-app theme (user ke screenshot wala design): near-black
+   background, sonahri/yellow accents, gold-border rounded card. Dono modes
+   mein dark hi rehta hai — signal colors isi par calibrated hain. */
+:root {
+  color-scheme: dark;
+  --bg: #050607;
+  --surface: #0c0e12;
+  --surface-2: #14161c;
+  --text: #f4f4ef;
+  --dim: #9aa0aa;
+  --border: #2b2718;
+  --accent: #f5c518;
+  --on-accent: #141005;
+  --gold: #f5c518;
+  --gold-bright: #ffd60a;
+  --gold-dim: #8a6d1f;
+  --buy: #22c55e;
+  --sell: #ef4444;
+  --wait: #f59e0b;
+  --radius: 16px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface-2);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: light) {
+  :root {
+    color-scheme: dark;
+    --bg: #050607;
+    --surface: #0c0e12;
+    --surface-2: #14161c;
+    --text: #f4f4ef;
+    --dim: #9aa0aa;
+    --border: #2b2718;
+    --accent: #f5c518;
+    --on-accent: #141005;
+  }
+}
+
+/* Sonahri border wala bara card — screenshot design ka markazi hissa. */
+.gold-card {
+  border: 1.5px solid var(--gold-dim);
+  box-shadow: 0 0 0 1px rgba(245, 197, 24, 0.12), 0 18px 50px rgba(0, 0, 0, 0.55);
+}
+.gold-label {
+  color: var(--gold-bright);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+.dark-select {
+  width: 100%;
+  appearance: none;
+  border: 1px solid var(--gold-dim);
+  border-radius: 12px;
+  background: var(--surface-2);
+  color: var(--text);
+  padding: 0.85rem 2.5rem 0.85rem 1rem;
+  font-size: 1rem;
+  font-weight: 600;
+  outline: none;
+}
+.dark-select:focus {
+  border-color: var(--gold);
+}
+
+/* Phone tap targets: at least 32px tall. */
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+}
+
+@keyframes signal-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+.signal-dot {
+  animation: signal-pulse 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .signal-dot { animation: none; }
+}
