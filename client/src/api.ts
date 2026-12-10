@@ -32,7 +32,7 @@ export const api = {
   adminStats: (args: { adminKey: string }) => callAction("adminStats", args),
   verifyKey: (args: { key: string; deviceId: string }) => callAction("verifyKey", args),
   adminListKeys: (args: { adminKey: string }) => callAction("adminListKeys", args),
-  adminCreateKey: (args: { adminKey: string; label: string }) =>
+  adminCreateKey: (args: { adminKey: string; label: string; isDemo?: boolean; expiresInMinutes?: number }) =>
     callAction("adminCreateKey", args),
   adminRevokeKey: (args: { adminKey: string; id: number; revoked: boolean }) =>
     callAction("adminRevokeKey", args),

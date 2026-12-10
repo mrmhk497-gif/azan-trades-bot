@@ -526,6 +526,9 @@ function AdminPanel({ adminKey }: { adminKey: string }) {
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<number | null>(null);
+  const [demoMinutes, setDemoMinutes] = useState(60);
+  const [demoKey, setDemoKey] = useState<MemberKey | null>(null);
+  const [demoBusy, setDemoBusy] = useState(false);
   const list = useQuery({
     queryKey: ["admin-keys"],
     queryFn: () => api.adminListKeys({ adminKey }),
@@ -572,6 +575,32 @@ function AdminPanel({ adminKey }: { adminKey: string }) {
       setNotice(`${row.label} ki key copy ho gayi.`);
     } catch {
       setNotice("Copy nahi hua — key upar card se manually copy kar lo.");
+    }
+  };
+
+  // Demo key: aik key jo har device par chalti hai, time khatam hone par
+  // khud band ho jati hai. Group mein share karne ke liye.
+  const createDemo = async () => {
+    setDemoBusy(true);
+    setNotice(null);
+    try {
+      const res = await api.adminCreateKey({
+        adminKey,
+        label: "DEMO KEY",
+        isDemo: true,
+        expiresInMinutes: demoMinutes,
+      });
+      if (res.ok && res.key) {
+        setDemoKey(res.key);
+        setNotice(`Demo key ban gayi: ${res.key.keyCode} — group mein share karo.`);
+        await list.refetch();
+      } else {
+        setNotice("Demo key nahi bani — dobara try karo.");
+      }
+    } catch {
+      setNotice("Demo key nahi bani — internet check karke dobara try karo.");
+    } finally {
+      setDemoBusy(false);
     }
   };
 
@@ -648,6 +677,60 @@ function AdminPanel({ adminKey }: { adminKey: string }) {
             </div>
           </div>
 
+          {/* DEMO KEY — aik key jo har device par chalti hai, time khatam hone par khud band. */}
+          <div className="mt-4 rounded-xl border border-dashed border-[var(--gold-dim)] bg-[var(--surface-2)] p-4">
+            <h3 className="gold-label text-sm">Demo Key — Group Ke Liye</h3>
+            <p className="mt-1.5 text-sm leading-relaxed text-[var(--dim)]">
+              Aik key jo <strong className="text-[var(--text)]">har device par chalegi</strong> — time khatam hone par
+              khud band ho jayegi. Group mein share karo; revoke bhi kar sakte ho.
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <label htmlFor="demo-expiry" className="text-sm font-bold text-[var(--dim)]">
+                Time:
+              </label>
+              <select
+                id="demo-expiry"
+                value={demoMinutes}
+                onChange={(e) => setDemoMinutes(Number(e.target.value))}
+                className="rounded-xl border border-[var(--gold-dim)] bg-[var(--surface)] px-3 py-2.5 text-base font-bold text-[var(--text)] outline-none focus:border-[var(--gold)]"
+              >
+                <option value={10}>10 minute</option>
+                <option value={30}>30 minute</option>
+                <option value={60}>1 ghanta</option>
+                <option value={180}>3 ghante</option>
+                <option value={720}>12 ghante</option>
+                <option value={1440}>24 ghante</option>
+                <option value={4320}>3 din</option>
+                <option value={10080}>7 din</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => void createDemo()}
+                disabled={demoBusy}
+                className="font-display flex-1 rounded-xl bg-[var(--accent)] px-4 py-2.5 text-base font-bold text-[var(--on-accent)] disabled:opacity-60"
+              >
+                {demoBusy ? "Demo key ban rahi hai…" : "DEMO KEY BANAO"}
+              </button>
+            </div>
+            {demoKey && (
+              <div className="mt-3 rounded-xl border border-[var(--gold)] bg-[var(--surface)] p-3 text-center">
+                <div className="font-mono text-lg font-bold tracking-wide" style={{ color: "var(--gold-bright)" }}>
+                  {demoKey.keyCode}
+                </div>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                  Khatam: {fmtDateTime(demoKey.expiresAt)} tak · Har device par chalegi
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void copyKey(demoKey)}
+                  className="mt-2 rounded-full bg-[var(--accent)] px-3.5 py-1 text-sm font-bold text-[var(--on-accent)]"
+                >
+                  {copiedId === demoKey.id ? "Copy ho gayi ✓" : "Copy Demo Key"}
+                </button>
+              </div>
+            )}
+          </div>
+
           <form onSubmit={create} className="mt-4">
             <label htmlFor="member-label" className="gold-label text-sm">
               Nayi Key — Person Ka Naam
@@ -708,6 +791,14 @@ function AdminPanel({ adminKey }: { adminKey: string }) {
                     >
                       {row.status === "active" ? "Active" : "Revoked"}
                     </span>
+                    {row.isDemo && (
+                      <span
+                        className="rounded-full px-2 py-0.5 text-[11px] font-bold uppercase tracking-wide"
+                        style={{ background: "var(--gold-bright)", color: "#221a00" }}
+                      >
+                        Demo
+                      </span>
+                    )}
                     <span className="ml-auto font-mono text-sm font-bold" style={{ color: "var(--gold-bright)" }}>
                       {row.keyCode}
                     </span>
@@ -716,6 +807,16 @@ function AdminPanel({ adminKey }: { adminKey: string }) {
                     Device: {row.deviceBound ? `bandha hua (${row.deviceShort}…)` : "abhi kisi device se nahi bandhi"} ·
                     Use: {row.useCount} baar · Aakhri use: {fmtDateTime(row.lastUsedAt)} · Bani: {fmtDateTime(row.createdAt)}
                   </p>
+                  {row.isDemo && (
+                    <p className="mt-1 text-xs leading-relaxed" style={{ color: "var(--gold-bright)" }}>
+                      Demo · Har device par chalti hai ·{" "}
+                      {row.expiresAt
+                        ? Date.now() > new Date(row.expiresAt).getTime()
+                          ? `Time khatam (${fmtDateTime(row.expiresAt)})`
+                          : `${fmtDateTime(row.expiresAt)} tak`
+                        : "Koi time limit nahi"}
+                    </p>
+                  )}
                   <div className="mt-2.5 flex flex-wrap gap-2">
                     <button
                       onClick={() => void copyKey(row)}
