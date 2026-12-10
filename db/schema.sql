@@ -29,3 +29,15 @@ CREATE TABLE IF NOT EXISTS member_keys (
   created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS member_keys_key_code ON member_keys (key_code);
+
+-- visits: visit counter + login record (Admin Panel stats ke liye).
+-- kind 'visit' = lock screen khuli; kind 'login' = kamyab key check.
+-- created_at ms epoch hai (PKT din ki ginti ke liye).
+CREATE TABLE IF NOT EXISTS visits (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  kind TEXT NOT NULL,
+  device_id TEXT,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS visits_kind_created ON visits (kind, created_at);
+CREATE INDEX IF NOT EXISTS visits_device_kind_created ON visits (device_id, kind, created_at);
