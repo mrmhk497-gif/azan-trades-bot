@@ -26,9 +26,19 @@ CREATE TABLE IF NOT EXISTS member_keys (
   device_id TEXT,
   use_count INTEGER NOT NULL DEFAULT 0,
   last_used_at INTEGER,
+  is_demo INTEGER NOT NULL DEFAULT 0,
+  expires_at INTEGER,
   created_at INTEGER NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS member_keys_key_code ON member_keys (key_code);
+
+-- DEMO keys (LIVE DB migration): pehle se bani member_keys table mein
+-- demo wale columns add karo. Turso SQL editor mein SIRF ye 2 lines
+-- chalao (aik dafa). Fresh install par CREATE TABLE upar wale mein ye
+-- columns pehle se hain, to ye lines wahan "duplicate column" error
+-- dengi — use ignore karo, baaki schema theek chalega.
+ALTER TABLE member_keys ADD COLUMN is_demo INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE member_keys ADD COLUMN expires_at INTEGER;
 
 -- visits: visit counter + login record (Admin Panel stats ke liye).
 -- kind 'visit' = lock screen khuli; kind 'login' = kamyab key check.
