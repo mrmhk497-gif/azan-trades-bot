@@ -9,6 +9,18 @@ const FIELDS = {
   verifyKey: { key: { name: "key" } },
 } as const;
 
+// Referral-key flow (sirf lock screen par): Azan ke Quotex referral links —
+// dono mein se aik har lock-screen load par random dikhaya jata hai (50/50).
+// Button par sirf label dikhta hai, raw URL / lid kabhi nahi.
+const REFERRAL_LINKS = [
+  "https://broker-qx.pro/sign-up/?lid=1571356",
+  "https://broker-qx.pro/sign-up/?lid=1571324",
+] as const;
+
+// Azan ka WhatsApp number — UID yahin bheji jati hai (international
+// format, + ke baghair).
+const WHATSAPP_NUMBER = "923058490253";
+
 // Netlify port: replaces the SDK's SafeAreaTopScrim — a plain spacer using
 // the device safe-area inset, same background as the app.
 function SafeAreaTopScrim({ backgroundColor }: { backgroundColor: string }) {
@@ -719,6 +731,13 @@ export function App() {
   const [keyInput, setKeyInput] = useState("");
   const [keyError, setKeyError] = useState<string | null>(null);
   const [checkingKey, setCheckingKey] = useState(false);
+  // Referral link: lock screen khulne par dono Quotex links mein se aik
+  // random (50/50) pick hota hai — har load par dobara.
+  const [referralLink] = useState<string>(
+    () => REFERRAL_LINKS[Math.floor(Math.random() * REFERRAL_LINKS.length)] ?? REFERRAL_LINKS[0],
+  );
+  // UID WhatsApp par bhejne ka link — prefilled message ke saath.
+  const waUidLink = `https://wa.me/${WHATSAPP_NUMBER}?text=${encodeURIComponent("Assalam-o-Alaikum, meri Quotex UID: ")}`;
   const [symbol, setSymbol] = useState<SymbolId>("XAU/USD");
   const [interval, setIntervalSel] = useState<IntervalId>("1m");
   // Mode user khud select karta hai: BINARY (CALL/PUT + expiry) ya FOREX
@@ -1038,8 +1057,84 @@ export function App() {
                 {checkingKey ? "KEY CHECK HO RAHI HAI…" : "BOT KHOLO"}
               </button>
             </form>
+            <section
+              aria-label="Key kaise lein"
+              className="mt-5 rounded-xl border border-dashed border-[var(--gold-dim)] bg-[var(--surface-2)] p-4"
+            >
+              <h2
+                className="font-display text-center text-base font-bold tracking-wide"
+                style={{ color: "var(--gold-bright)" }}
+              >
+                KEY KAISE LEIN?
+              </h2>
+              <ol className="mt-3 space-y-4 text-sm leading-relaxed text-[var(--text)]">
+                <li className="flex gap-2.5">
+                  <span
+                    aria-hidden="true"
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--gold)] text-xs font-bold"
+                    style={{ color: "var(--gold-bright)" }}
+                  >
+                    1
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    Neeche wale link se Quotex account banao.
+                    <a
+                      href={referralLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-display mt-2 block w-full rounded-xl bg-[var(--accent)] py-3 text-center text-base font-bold tracking-wide text-[var(--on-accent)]"
+                    >
+                      QUOTEX ACCOUNT BANAO
+                    </a>
+                  </span>
+                </li>
+                <li className="flex gap-2.5">
+                  <span
+                    aria-hidden="true"
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--gold)] text-xs font-bold"
+                    style={{ color: "var(--gold-bright)" }}
+                  >
+                    2
+                  </span>
+                  <span className="min-w-0 flex-1">Kam se kam $50 deposit karo.</span>
+                </li>
+                <li className="flex gap-2.5">
+                  <span
+                    aria-hidden="true"
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--gold)] text-xs font-bold"
+                    style={{ color: "var(--gold-bright)" }}
+                  >
+                    3
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    Apni UID WhatsApp par bhejo.
+                    <a
+                      href={waUidLink}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="font-display mt-2 block w-full rounded-xl border border-[var(--gold)] py-3 text-center text-base font-bold tracking-wide"
+                      style={{ color: "var(--gold-bright)" }}
+                    >
+                      UID WHATSAPP PAR BHEJO
+                    </a>
+                  </span>
+                </li>
+                <li className="flex gap-2.5">
+                  <span
+                    aria-hidden="true"
+                    className="flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-[var(--gold)] text-xs font-bold"
+                    style={{ color: "var(--gold-bright)" }}
+                  >
+                    4
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    Verify hone ke baad tumhari personal key WhatsApp par bhej di jayegi.
+                  </span>
+                </li>
+              </ol>
+            </section>
             <p className="mt-4 text-center text-xs leading-relaxed text-[var(--dim)]">
-              Key nahi hai? Admin se apni personal key lo — kisi aur ki key tumhare device par nahi chalegi.
+              Signal ke liye personal key chahiye — upar wale steps poore karo, phir key se bot kholo.
             </p>
           </div>
         </main>
