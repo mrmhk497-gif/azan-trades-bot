@@ -532,6 +532,14 @@ function AdminPanel({ adminKey }: { adminKey: string }) {
   });
   const keys: MemberKey[] = list.data?.ok ? list.data.keys : [];
 
+  // Stats strip: Admin Panel khulne par load hoti hain. Fail ho to dashes
+  // dikhte hain — kabhi error popup nahi.
+  const stats = useQuery({
+    queryKey: ["admin-stats"],
+    queryFn: () => api.adminStats({ adminKey }),
+  });
+  const st = stats.data?.ok ? stats.data : null;
+
   const create = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!label.trim()) {
@@ -611,6 +619,34 @@ function AdminPanel({ adminKey }: { adminKey: string }) {
             Har person ki <strong className="text-[var(--text)]">apni alag key</strong> banao aur sirf usi ko private
             bhejo. Key pehli login par us ke device se bandh jati hai — doosra device wahi key use nahi kar sakega.
           </p>
+
+          {/* Stats strip — visits, members, signals. */}
+          <div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4" aria-label="Bot stats">
+            <div className="rounded-xl border border-[var(--gold-dim)] bg-[var(--surface-2)] px-3 py-3 text-center">
+              <div className="font-display text-2xl font-bold" style={{ color: "var(--gold-bright)" }}>
+                {st ? st.totalVisits : "—"}
+              </div>
+              <div className="mt-0.5 text-[11px] font-bold uppercase tracking-wide text-[var(--dim)]">Total Visits</div>
+            </div>
+            <div className="rounded-xl border border-[var(--gold-dim)] bg-[var(--surface-2)] px-3 py-3 text-center">
+              <div className="font-display text-2xl font-bold" style={{ color: "var(--gold-bright)" }}>
+                {st ? st.todayVisits : "—"}
+              </div>
+              <div className="mt-0.5 text-[11px] font-bold uppercase tracking-wide text-[var(--dim)]">Aaj ke Visits</div>
+            </div>
+            <div className="rounded-xl border border-[var(--gold-dim)] bg-[var(--surface-2)] px-3 py-3 text-center">
+              <div className="font-display text-2xl font-bold" style={{ color: "var(--gold-bright)" }}>
+                {st ? `${st.activeMembers}/${st.totalMembers}` : "—"}
+              </div>
+              <div className="mt-0.5 text-[11px] font-bold uppercase tracking-wide text-[var(--dim)]">Members</div>
+            </div>
+            <div className="rounded-xl border border-[var(--gold-dim)] bg-[var(--surface-2)] px-3 py-3 text-center">
+              <div className="font-display text-2xl font-bold" style={{ color: "var(--gold-bright)" }}>
+                {st ? st.totalSignals : "—"}
+              </div>
+              <div className="mt-0.5 text-[11px] font-bold uppercase tracking-wide text-[var(--dim)]">Signals</div>
+            </div>
+          </div>
 
           <form onSubmit={create} className="mt-4">
             <label htmlFor="member-label" className="gold-label text-sm">
@@ -805,6 +841,13 @@ export function App() {
     const id = window.setInterval(() => setNowTick(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
+
+  // Visit counter: lock screen khulne par aik dafa. Server aik device ki
+  // aik PKT din mein sirf aik visit ginta hai. Fire-and-forget — fail ho
+  // to bhi UI ko kuch nahi hota, kuch dikhaya nahi jata.
+  useEffect(() => {
+    api.trackVisit({ deviceId }).catch(() => {});
+  }, [deviceId]);
 
   // Beep on a NEW signal candle (only when the user turned sound on).
   useEffect(() => {

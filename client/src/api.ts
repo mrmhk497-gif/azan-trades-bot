@@ -28,6 +28,8 @@ async function callAction<A extends keyof typeof Actions>(
 }
 
 export const api = {
+  trackVisit: (args: { deviceId: string }) => callAction("trackVisit", args),
+  adminStats: (args: { adminKey: string }) => callAction("adminStats", args),
   verifyKey: (args: { key: string; deviceId: string }) => callAction("verifyKey", args),
   adminListKeys: (args: { adminKey: string }) => callAction("adminListKeys", args),
   adminCreateKey: (args: { adminKey: string; label: string }) =>
