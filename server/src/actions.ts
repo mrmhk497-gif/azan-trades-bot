@@ -35,7 +35,7 @@ function defineAction<R extends z.ZodTypeAny, P extends z.ZodTypeAny>(
   return def;
 }
 
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, gte } from "drizzle-orm";
 import * as schema from "./schema";
 
 // ---------------------------------------------------------------------------
@@ -1735,7 +1735,64 @@ function toMemberKeyOut(row: typeof schema.memberKeys.$inferSelect): MemberKeyOu
   };
 }
 
+// ---------------------------------------------------------------------------
+// Visit counter + admin stats (visits table)
+// ---------------------------------------------------------------------------
+
+// PKT din ki shuruaat, ms epoch mein. PKT = UTC+5, DST nahi hota.
+function pktDayStartMs(now: number = Date.now()): number {
+  const shifted = new Date(now + 5 * 60 * 60 * 1000);
+  shifted.setUTCHours(0, 0, 0, 0);
+  return shifted.getTime() - 5 * 60 * 60 * 1000;
+}
+
+async function recordVisit(kind: "visit" | "login", deviceId: string): Promise<void> {
+  const db = getDb();
+  await db.insert(schema.visits).values({ kind, deviceId, createdAt: Date.now() });
+}
+
+// Login record kabhi login ko fail nahi karne deta — error khamoshi se nigal lo.
+async function recordLoginSafe(deviceId: string): Promise<void> {
+  try {
+    await recordVisit("login", deviceId);
+  } catch {
+    /* stats ki wajah se login nahi rukna chahiye */
+  }
+}
+
 export const Actions = {
+  trackVisit: defineAction({
+    description:
+      "Visit counter (public, koi key nahi chahiye): lock screen khulne par aik dafa call hota hai. Aik device ki aik PKT din mein sirf aik 'visit' ginti hoti hai — dobara call par kuch nahi hota. Kabhi throw nahi karta, taake stats ki kharabi lock screen ko na tore.",
+    request: z.object({
+      deviceId: z.string().trim().min(8).max(128),
+    }),
+    response: z.object({ ok: z.boolean() }),
+    async handler(args): Promise<{ ok: boolean }> {
+      try {
+        const db = getDb();
+        const dayStart = pktDayStartMs();
+        const existing = await db
+          .select({ id: schema.visits.id })
+          .from(schema.visits)
+          .where(
+            and(
+              eq(schema.visits.kind, "visit"),
+              eq(schema.visits.deviceId, args.deviceId),
+              gte(schema.visits.createdAt, dayStart),
+            ),
+          )
+          .limit(1);
+        if (existing.length === 0) {
+          await recordVisit("visit", args.deviceId);
+        }
+      } catch {
+        /* visit counter kabhi lock screen nahi torta */
+      }
+      return { ok: true };
+    },
+  }),
+
   verifyKey: defineAction({
     description:
       "Checks an access key server-side: the master key opens the bot as admin (signals plus the Admin Panel inside Settings), a member key opens signals only from its bound device (first login binds the device) with no key management. Wrong, revoked, or other-device keys all return the same generic failure.",
@@ -1745,8 +1802,12 @@ export const Actions = {
     }),
     response: z.object({ ok: z.boolean(), role: z.enum(["admin", "member"]).nullable() }),
     async handler(args): Promise<{ ok: boolean; role: "admin" | "member" | null }> {
-      if (adminKeyOk(args.key)) return { ok: true, role: "admin" };
+      if (adminKeyOk(args.key)) {
+        await recordLoginSafe(args.deviceId);
+        return { ok: true, role: "admin" };
+      }
       const ok = await memberKeyOk(args.key, args.deviceId, true);
+      if (ok) await recordLoginSafe(args.deviceId);
       return ok ? { ok: true, role: "member" } : { ok: false, role: null };
     },
   }),
@@ -1834,6 +1895,84 @@ export const Actions = {
         .set({ deviceId: null })
         .where(eq(schema.memberKeys.id, args.id));
       return { ok: true };
+    },
+  }),
+
+  adminStats: defineAction({
+    description:
+      "Admin only (master key verified server-side): visit/login/member/signal counts Admin Panel ke stats strip ke liye. 'Aaj' ka matlab PKT din hai. Agar visits table abhi nahi bani (schema run nahi hua) to visit/login numbers zero milte hain — baaki counts phir bhi kaam karte hain.",
+    request: z.object({ adminKey: z.string().max(64) }),
+    response: z.object({
+      ok: z.boolean(),
+      totalVisits: z.number(),
+      todayVisits: z.number(),
+      totalLogins: z.number(),
+      todayLogins: z.number(),
+      totalMembers: z.number(),
+      activeMembers: z.number(),
+      totalSignals: z.number(),
+      signalsToday: z.number(),
+    }),
+    async handler(args): Promise<{
+      ok: boolean;
+      totalVisits: number;
+      todayVisits: number;
+      totalLogins: number;
+      todayLogins: number;
+      totalMembers: number;
+      activeMembers: number;
+      totalSignals: number;
+      signalsToday: number;
+    }> {
+      const zero = {
+        ok: false,
+        totalVisits: 0,
+        todayVisits: 0,
+        totalLogins: 0,
+        todayLogins: 0,
+        totalMembers: 0,
+        activeMembers: 0,
+        totalSignals: 0,
+        signalsToday: 0,
+      };
+      if (!adminKeyOk(args.adminKey)) return zero;
+      const db = getDb();
+      const dayStart = pktDayStartMs();
+      let totalVisits = 0;
+      let todayVisits = 0;
+      let totalLogins = 0;
+      let todayLogins = 0;
+      try {
+        const rows = await db
+          .select({ kind: schema.visits.kind, createdAt: schema.visits.createdAt })
+          .from(schema.visits);
+        for (const row of rows) {
+          if (row.kind === "visit") {
+            totalVisits++;
+            if (row.createdAt >= dayStart) todayVisits++;
+          } else if (row.kind === "login") {
+            totalLogins++;
+            if (row.createdAt >= dayStart) todayLogins++;
+          }
+        }
+      } catch {
+        // visits table abhi nahi bani — visit/login numbers zero hi rahen.
+      }
+      const members = await db.select({ status: schema.memberKeys.status }).from(schema.memberKeys);
+      const signals = await db
+        .select({ createdAt: schema.signalLog.createdAt })
+        .from(schema.signalLog);
+      return {
+        ok: true,
+        totalVisits,
+        todayVisits,
+        totalLogins,
+        todayLogins,
+        totalMembers: members.length,
+        activeMembers: members.filter((m) => m.status === "active").length,
+        totalSignals: signals.length,
+        signalsToday: signals.filter((s) => s.createdAt.getTime() >= dayStart).length,
+      };
     },
   }),
 

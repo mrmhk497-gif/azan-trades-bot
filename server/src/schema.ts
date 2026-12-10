@@ -38,3 +38,15 @@ export const memberKeys = sqliteTable("member_keys", {
     .notNull()
     .$defaultFn(() => new Date()),
 });
+
+// visits: visit counter + login record (Admin Panel stats ke liye).
+// kind 'visit' = lock screen khuli (aik device ki aik din mein sirf aik
+// ginti hoti hai — dedupe server par hoti hai); kind 'login' = kamyab
+// key check (admin ya member). created_at plain ms epoch hai taake PKT
+// din ki ginti seedha number comparison se ho.
+export const visits = sqliteTable("visits", {
+  id: integer("id").primaryKey({ autoIncrement: true }),
+  kind: text("kind", { enum: ["visit", "login"] }).notNull(),
+  deviceId: text("device_id"),
+  createdAt: integer("created_at").notNull(),
+});
