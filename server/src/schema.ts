@@ -26,6 +26,8 @@ export const signalLog = sqliteTable("signal_log", {
 // member_keys: har person ki apni access key (admin panel se banti hai).
 // device_id pehli kamyab login par bandh jata hai — doosra device usi key
 // se login nahi kar sakta jab tak admin device reset na kare.
+// DEMO key (is_demo = 1): kisi device se nahi bandhti — har device par
+// chalti hai — aur expires_at guzarne par khud band ho jati hai.
 export const memberKeys = sqliteTable("member_keys", {
   id: integer("id").primaryKey({ autoIncrement: true }),
   label: text("label").notNull(),
@@ -34,6 +36,8 @@ export const memberKeys = sqliteTable("member_keys", {
   deviceId: text("device_id"),
   useCount: integer("use_count").notNull().default(0),
   lastUsedAt: integer("last_used_at", { mode: "timestamp_ms" }),
+  isDemo: integer("is_demo").notNull().default(0),
+  expiresAt: integer("expires_at", { mode: "timestamp_ms" }),
   createdAt: integer("created_at", { mode: "timestamp_ms" })
     .notNull()
     .$defaultFn(() => new Date()),

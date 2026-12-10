@@ -1668,7 +1668,10 @@ function normalizeKey(key: string): string {
  * Member key check + device binding. Pehli kamyab login par device bandh
  * jata hai; doosra device reject hota hai. `countUse` sirf asal login
  * (verifyKey) par true hai — getSignal ki polling use-count nahi barhati.
- * Wajah (ghalat key / revoked / doosra device) caller ko NAHI batayi jati.
+ * Wajah (ghalat key / revoked / doosra device / time khatam) caller ko
+ * NAHI batayi jati.
+ * DEMO key (is_demo = 1): kisi device se nahi bandhti — har device par
+ * chalti hai. expires_at guzar jaye to key khud band ho jati hai.
  */
 async function memberKeyOk(
   key: string,
@@ -1685,9 +1688,11 @@ async function memberKeyOk(
     .limit(1);
   const row = rows[0];
   if (!row || row.status !== "active") return false;
-  if (row.deviceId != null && row.deviceId !== deviceId) return false;
+  if (row.expiresAt != null && Date.now() > row.expiresAt.getTime()) return false;
+  const isDemo = row.isDemo === 1;
+  if (!isDemo && row.deviceId != null && row.deviceId !== deviceId) return false;
   const patch: { deviceId?: string; useCount?: number; lastUsedAt?: Date } = {};
-  if (row.deviceId == null) patch.deviceId = deviceId;
+  if (!isDemo && row.deviceId == null) patch.deviceId = deviceId;
   if (countUse) {
     patch.useCount = row.useCount + 1;
     patch.lastUsedAt = new Date();
@@ -1716,6 +1721,8 @@ const memberKeyOut = z.object({
   deviceShort: z.string().nullable(),
   useCount: z.number(),
   lastUsedAt: z.string().nullable(),
+  isDemo: z.boolean(),
+  expiresAt: z.string().nullable(),
   createdAt: z.string(),
 });
 
@@ -1731,6 +1738,8 @@ function toMemberKeyOut(row: typeof schema.memberKeys.$inferSelect): MemberKeyOu
     deviceShort: row.deviceId ? row.deviceId.slice(0, 8) : null,
     useCount: row.useCount,
     lastUsedAt: row.lastUsedAt ? row.lastUsedAt.toISOString() : null,
+    isDemo: row.isDemo === 1,
+    expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
   };
 }
@@ -1831,15 +1840,22 @@ export const Actions = {
 
   adminCreateKey: defineAction({
     description:
-      "Admin only (master key verified server-side): creates a new personal member key with the given name/label and returns it so the admin can copy and send it privately.",
+      "Admin only (master key verified server-side): creates a new personal member key with the given name/label and returns it so the admin can copy and send it privately. Demo key (isDemo) kisi device se nahi bandhti — har device par chalti hai — aur expiresInMinutes guzarne par khud band ho jati hai.",
     request: z.object({
       adminKey: z.string().max(64),
       label: z.string().trim().min(1).max(60),
+      isDemo: z.boolean().optional(),
+      expiresInMinutes: z.number().int().min(1).max(60 * 24 * 30).optional(),
     }),
     response: z.object({ ok: z.boolean(), key: memberKeyOut.nullable() }),
     async handler(args): Promise<{ ok: boolean; key: MemberKeyOut | null }> {
       if (!adminKeyOk(args.adminKey)) return { ok: false, key: null };
       const db = getDb();
+      const isDemo = args.isDemo === true;
+      const expiresAt =
+        isDemo && args.expiresInMinutes
+          ? new Date(Date.now() + args.expiresInMinutes * 60 * 1000)
+          : null;
       for (let attempt = 0; attempt < 10; attempt++) {
         const code = generateMemberKeyCode();
         const existing = await db
@@ -1850,7 +1866,7 @@ export const Actions = {
         if (existing.length > 0) continue;
         const inserted = await db
           .insert(schema.memberKeys)
-          .values({ label: args.label, keyCode: code })
+          .values({ label: args.label, keyCode: code, isDemo: isDemo ? 1 : 0, expiresAt })
           .returning();
         const row = inserted[0];
         if (row) return { ok: true, key: toMemberKeyOut(row) };
