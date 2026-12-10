@@ -6,9 +6,18 @@
 // unchanged. Connection is lazy: the client is only created on the first
 // query, so importing this module never throws when env vars are missing
 // (the error surfaces on the first DB call instead, with a clear message).
+//
+// IMPORTANT: use the pure-HTTP web client (`@libsql/client/web`), NOT the
+// Node client (`@libsql/client`). The Node client statically requires the
+// native `libsql` binding (`@libsql/linux-x64-gnu`), which Netlify's
+// function bundler does not ship — the live function crashed at import
+// with 502 Runtime.ImportModuleError and EVERY key/signal check failed
+// with a network error (10 Dec 2026). The web client has no native
+// dependency and speaks the same execute/batch interface drizzle needs;
+// Turso is remote (libsql://) so all queries go over HTTP anyway.
 
-import { createClient } from "@libsql/client";
-import { drizzle } from "drizzle-orm/libsql";
+import { createClient } from "@libsql/client/web";
+import { drizzle } from "drizzle-orm/libsql/web";
 import * as schema from "./schema";
 
 let _db: ReturnType<typeof drizzle<typeof schema>> | null = null;
