@@ -110,3 +110,47 @@
 @media (prefers-reduced-motion: reduce) {
   .signal-dot { animation: none; }
 }
+
+/* --- V2 states --------------------------------------------------------- */
+/* Countdown digits hilti nahi — tabular numbers */
+.tnum { font-variant-numeric: tabular-nums; }
+
+/* TAYYAR RAHO: amber pulsing border. Confirmed green/red se kabhi confuse
+   nahi hona chahiye, is liye rang bhi alag hai aur harkat bhi. */
+@keyframes prealert-glow {
+  0%, 100% { box-shadow: 0 0 0 1px rgba(245, 158, 11, 0.25), 0 0 22px rgba(245, 158, 11, 0.10); }
+  50% { box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.65), 0 0 34px rgba(245, 158, 11, 0.28); }
+}
+.prealert-card { animation: prealert-glow 1.8s ease-in-out infinite; }
+@media (prefers-reduced-motion: reduce) {
+  .prealert-card { animation: none; box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.5); }
+}
+
+/* News blackout ki laal patti — aam NO TRADE se ek nazar mein alag */
+.blackout-stripes {
+  background: repeating-linear-gradient(
+    -45deg,
+    var(--sell) 0 12px,
+    #2a0d0d 12px 24px
+  );
+}
+
+/* Forex ticket ki phatne wali line */
+.ticket-dash {
+  height: 2px;
+  background-image: linear-gradient(to right, var(--gold-dim) 55%, transparent 45%);
+  background-size: 12px 2px;
+  background-repeat: repeat-x;
+  opacity: 0.7;
+}
+
+/* Number inputs par browser ke chhote arrows nahi */
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+input[type="number"] { -moz-appearance: textfield; appearance: textfield; }
+
+/* 360px par kuch bahar na nikle */
+html, body { overflow-x: hidden; }
