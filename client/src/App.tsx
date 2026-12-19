@@ -108,11 +108,31 @@ function parseDir(v: unknown): Dir | null {
 function normInterval(v: unknown, fallback = "1m"): string {
   const s = typeof v === "string" ? v.trim() : "";
   if (/^(1h|60m|60|1H|H1)$/.test(s)) return "1H";
-  if (["1m", "5m", "15m", "30m"].includes(s)) return s;
+  if (/^(4h|240m|4H|H4)$/.test(s)) return "4H";
+  if (["1m", "5m", "10m", "15m", "30m"].includes(s)) return s;
   return s || fallback;
 }
+const INTERVAL_SEC: Record<string, number> = {
+  "1m": 60, "5m": 300, "10m": 600, "15m": 900, "30m": 1800, "1H": 3600, "4H": 14400,
+};
 function intervalSecOf(iv: string): number {
-  return iv === "1H" ? 3600 : iv === "15m" ? 900 : iv === "5m" ? 300 : iv === "30m" ? 1800 : 60;
+  return INTERVAL_SEC[iv] ?? 60;
+}
+
+// Darja server se aata hai, client khud nahi banata. Client ke paas na model
+// hai na darjon ka naap, to yahan andaza lagana screen ko jhoot bolna hoga.
+type Tier = "mazboot" | "theek" | "kamzor";
+type TierStats = { winPct: number; n: number; scope: string | null };
+function normTier(o: Raw): { tier: Tier | null; tierStats: TierStats | null } {
+  const t = pStr(o, "tier");
+  const tier = t === "mazboot" || t === "theek" || t === "kamzor" ? t : null;
+  const st = asObj(pick(o, "tierStats"));
+  const winPct = pNum(st, "winPct");
+  const n = pNum(st, "n");
+  return {
+    tier,
+    tierStats: tier && winPct != null && n != null ? { winPct, n, scope: pStr(st, "scope") } : null,
+  };
 }
 
 // Conventional pip size — sirf tab jab server ne pips na diye hon.
@@ -341,6 +361,13 @@ type SignalData = {
   lateBySeconds: number | null;
   confirmPending: boolean;
   confirmRetryAfterMs: number | null;
+  tier: Tier | null;
+  tierStats: TierStats | null;
+  setupKind: string | null;
+  rank: number | null;
+  infoOnly: boolean;
+  reasonCode: string | null;
+  headline: string | null;
   scannerNote: string | null;
   scannerChecks: { label: string; state: string }[];
   reason: string | null;
@@ -440,6 +467,7 @@ function translateRealSignal(raw: Raw, wantMode: SignalMode): Raw {
       interval: iv,
       intervalSec: intervalSecOf(iv),
       status: pStr(fx, "state") === "SIGNAL" ? "CONFIRMED" : "NO_TRADE",
+      reasonCode: pStr(fx, "reasonCode"),
       reason: pStr(fx, "reason"),
       warnings: pArr(fx, "warnings"),
       newsBlackout: pStr(fx, "reasonCode") === "news_blackout" ? { event: null } : null,
@@ -480,6 +508,13 @@ function translateRealSignal(raw: Raw, wantMode: SignalMode): Raw {
     confirmRetryAfterMs: pNum(bin, "confirmRetryAfterMs"),
     stillTradeable: pBool(bin, "stillTradeable"),
     lateBySeconds: pNum(bin, "lateBySeconds"),
+    tier: pStr(bin, "tier"),
+    tierStats: pick(bin, "tierStats"),
+    setupKind: pStr(bin, "setupKind"),
+    rank: pNum(bin, "rank"),
+    infoOnly: pBool(bin, "infoOnly") ?? false,
+    reasonCode: pStr(bin, "reasonCode"),
+    headline: pStr(bin, "headline"),
     reason,
     warnings: pArr(bin, "warnings"),
     newsBlackout: pStr(bin, "reasonCode") === "news_blackout" ? { event: eventMatch?.[1]?.trim() ?? null } : null,
@@ -570,6 +605,12 @@ function normSignalData(rawIn: unknown, wantMode: SignalMode): SignalData {
     lateBySeconds: pNum(raw, "lateBySeconds"),
     confirmPending: pBool(raw, "confirmPending") ?? false,
     confirmRetryAfterMs: pNum(raw, "confirmRetryAfterMs"),
+    ...normTier(raw),
+    setupKind: pStr(raw, "setupKind"),
+    rank: pNum(raw, "rank"),
+    infoOnly: pBool(raw, "infoOnly") ?? false,
+    reasonCode: pStr(raw, "reasonCode"),
+    headline: pStr(raw, "headline"),
     scannerNote: pStr(raw, "scannerNote"),
     scannerChecks: pArr(raw, "scannerChecks").map((c) => { const o = asObj(c); return { label: pStr(o, "label") ?? "", state: pStr(o, "state") ?? "neutral" }; }).filter((c) => c.label),
     reason,
@@ -663,6 +704,12 @@ type ScanRow = {
   preAlert: PreAlert | null;
   news: NewsInfo | null;
   backtest: Backtest;
+  tier: Tier | null;
+  tierStats: TierStats | null;
+  setupKind: string | null;
+  rank: number | null;
+  infoOnly: boolean;
+  reasonCode: string | null;
 };
 
 function normScanRow(rawIn: unknown, wantMode: SignalMode = "binary"): ScanRow {
@@ -682,7 +729,9 @@ function normScanRow(rawIn: unknown, wantMode: SignalMode = "binary"): ScanRow {
     interval: normInterval(pick(raw, "interval", "timeframe")),
     stale: pBool(raw, "stale", "marketClosed") ?? false,
     status: resolveStatus({ explicit, direction, preAlert, news, reason }),
-    direction,
+    // Scan ki har row chalti candle ki hai, to direction pre-alert mein hoti
+    // hai. Ranking ke liye wo yahin chahiye.
+    direction: direction ?? preAlert?.direction ?? null,
     reason,
     strength: pStr(sig, "strength") ?? "kamzor",
     strategyCount: pNum(sig, "strategyCount", "agreeCount") || (pNum(sig, "score") ?? 0),
@@ -697,6 +746,11 @@ function normScanRow(rawIn: unknown, wantMode: SignalMode = "binary"): ScanRow {
     preAlert,
     news,
     backtest: normBacktest(pick(raw, "backtest")),
+    ...normTier(raw),
+    setupKind: pStr(raw, "setupKind"),
+    rank: pNum(raw, "rank"),
+    infoOnly: pBool(raw, "infoOnly") ?? false,
+    reasonCode: pStr(raw, "reasonCode"),
   };
 }
 
@@ -737,16 +791,18 @@ async function callSignalAction(
   action: "getSignal" | "scanPair",
   args: SignalArgs,
 ): Promise<{ ok: boolean; error: string | null; data: unknown }> {
-  // Real server: interval hamesha binary (1m/5m) hai, forex apne
-  // forexInterval (15m/1h) mein jata hai, aur confirm ek alag phase hai
-  // jis mein pre-alert wali candle ka time wapas bheja jata hai.
+  // Binary 1m-30m hai, forex 1m-4H. Forex par bhi chart ke liye ek binary
+  // interval jata hai: chuna hua timeframe binary list mein ho to wohi,
+  // warna 30m, taake 1H/4H ka plan 5m ke chart par be-maani na lagay.
+  const serverTf = args.interval === "1H" ? "1h" : args.interval === "4H" ? "4h" : args.interval;
+  const chartIv = ["1m", "5m", "10m", "15m", "30m"].includes(args.interval) ? args.interval : "30m";
   const serverArgs: Raw =
     action === "scanPair"
-      ? { symbol: args.symbol, interval: args.interval === "5m" ? "5m" : "1m", key: args.key, deviceId: args.deviceId }
+      ? { symbol: args.symbol, interval: chartIv, key: args.key, deviceId: args.deviceId }
       : {
           symbol: args.symbol,
-          interval: args.mode === "forex" ? "5m" : args.interval,
-          forexInterval: args.mode === "forex" ? (args.interval === "1H" ? "1h" : "15m") : "15m",
+          interval: args.mode === "forex" ? chartIv : args.interval,
+          forexInterval: args.mode === "forex" ? serverTf : "15m",
           phase: args.confirm ? "confirm" : "generate",
           ...(args.confirm && args.confirmCandleAt ? { confirmCandleAt: args.confirmCandleAt } : {}),
           key: args.key,
@@ -826,7 +882,45 @@ type ZoneBand = { top: number; bottom: number };
 
 // Binary expiry label: timeframe hi expiry hai (1m = 1 MINUTE, 5m = 5 MINUTES).
 function expiryLabel(interval: string): string {
-  return interval === "5m" ? "5 MINUTES" : interval === "15m" ? "15 MINUTES" : interval === "1H" ? "1 HOUR" : "1 MINUTE";
+  const m: Record<string, string> = {
+    "1m": "1 MINUTE", "5m": "5 MINUTES", "10m": "10 MINUTES",
+    "15m": "15 MINUTES", "30m": "30 MINUTES", "1H": "1 HOUR", "4H": "4 HOURS",
+  };
+  return m[interval] ?? interval;
+}
+
+// Timeframe ki list, teeno panels ke liye ek hi. 360px par saat buttons bhi
+// poori aati hain kyunke label chhota hai (1m, 5m, …) — lambay "15 MINUTES"
+// walay buttons is list ko phone se bahar dhakel detay.
+function TimeframePicker({
+  options, value, onChange, label,
+}: {
+  options: readonly string[]; value: string; onChange: (iv: string) => void; label: string;
+}) {
+  return (
+    <div
+      className="mt-2 grid gap-1"
+      style={{ gridTemplateColumns: `repeat(${options.length}, minmax(0, 1fr))` }}
+      role="group"
+      aria-label={label}
+    >
+      {options.map((iv) => (
+        <button
+          key={iv}
+          onClick={() => onChange(iv)}
+          aria-pressed={value === iv}
+          className="font-display min-w-0 rounded-xl border-2 px-0.5 py-2.5 text-sm font-bold"
+          style={{
+            borderColor: value === iv ? "var(--gold)" : "var(--border)",
+            background: value === iv ? "var(--surface-2)" : "transparent",
+            color: value === iv ? "var(--gold-bright)" : "var(--dim)",
+          }}
+        >
+          {iv}
+        </button>
+      ))}
+    </div>
+  );
 }
 
 function strengthWord(strength: string): string {
@@ -1899,7 +1993,7 @@ function StrategiesAgreed({ data, muted = false, compact = false }: { data: Sign
   return (
     <div className="w-full text-left">
       <div className="flex flex-wrap items-baseline justify-between gap-x-2 text-sm">
-        <span className="text-[var(--dim)]">Confidence</span>
+        <span className="text-[var(--dim)]">Setup</span>
         <span className="font-display font-bold" style={{ color: sColor }}>
           {strengthWord(strength)}
           <span className="ml-2 font-mono text-xs font-medium text-[var(--dim)]">
@@ -1979,6 +2073,178 @@ function Tafseel({ children, label = "Aur tafseel" }: { children: React.ReactNod
   );
 }
 
+
+// ---------------------------------------------------------------------------
+// Darja. Ye sajawat nahi hai — KAMZOR ka sarmayi rang, us ka lafz aur entry
+// countdown ka na hona hi wo hifazat hai jis ke baghair direction hamesha
+// dena member ko pehle se zyada nuqsan karay ga. Koi "confidence 78%" yahan
+// nahi banta: model ka score jeet ka imkaan nahi hai, aur 0.58 score ne
+// forex par 52% diya tha. Screen par darja aur us darjay ka naapa hua
+// Win% jata hai, sample ke saath.
+// ---------------------------------------------------------------------------
+
+const TIER_META: Record<Tier, { word: string; dots: string; color: string }> = {
+  mazboot: { word: "MAZBOOT", dots: "●●●", color: "var(--gold-bright)" },
+  theek: { word: "THEEK", dots: "●●○", color: "var(--wait)" },
+  kamzor: { word: "KAMZOR", dots: "●○○", color: "var(--dim)" },
+};
+
+/** KAMZOR par direction sarmayi hai — hara/laal khud ek sifarish hota hai. */
+const tierDirColor = (tier: Tier | null, d: Dir) =>
+  tier === "kamzor" ? "#8a94a6" : dirColorOf(d);
+
+function TierBadge({ tier, big = false }: { tier: Tier; big?: boolean }) {
+  const m = TIER_META[tier];
+  return (
+    <span
+      className={`inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 font-mono font-bold uppercase tracking-wide ${big ? "text-sm" : "text-[11px]"}`}
+      style={{ borderColor: m.color, color: m.color }}
+    >
+      <span aria-hidden="true" className="tracking-[0.12em]">{m.dots}</span>
+      {m.word}
+    </span>
+  );
+}
+
+function TierLine({ tier, stats, interval }: { tier: Tier | null; stats: TierStats | null; interval: string }) {
+  if (!tier || !stats) return null;
+  const m = TIER_META[tier];
+  return (
+    <div className="text-center">
+      <p className="text-sm leading-relaxed text-[var(--dim)]">
+        Test mein {interval} ke aise setup{" "}
+        <strong className="tnum font-mono text-base" style={{ color: m.color }}>
+          {stats.winPct.toFixed(1)}%
+        </strong>{" "}
+        jeetay <span className="tnum font-mono text-xs">({stats.n.toLocaleString("en-US")} trades)</span>
+      </p>
+      {tier === "theek" && stats.winPct < 54.1 && (
+        <p className="mt-1 text-xs leading-relaxed" style={{ color: "var(--wait)" }}>
+          85% payout par ye darja bhi breakeven (54.1%) se neeche tha — payout dekh kar lo, size chhota rakho.
+        </p>
+      )}
+      {tier === "mazboot" && (
+        <p className="mt-1 text-xs text-[var(--dim)]">
+          Mazboot sirf crypto par banta hai, kyunke test mein forex wahan tak gaya hi nahi.
+        </p>
+      )}
+    </div>
+  );
+}
+
+type BetterPair = { loading: boolean; best: ScanRow | null; checked: boolean } | null;
+
+/**
+ * "Is waqt behtar mauqa kahan hai" — KAMZOR aur rukawat ke neeche.
+ * Aadhe weekday scans mein sab se behtar mauqa bhi KAMZOR hota hai, to jab
+ * kuch na ho to ye line wohi kehti hai. Ranking khud jhoot nahi banani
+ * chahiye: pehle number par hona koi sifarish nahi hai.
+ */
+function BetterPairLine({
+  better, interval, onOpen,
+}: {
+  better: BetterPair; interval: string; onOpen: (row: ScanRow) => void;
+}) {
+  if (!better) return null;
+  if (better.loading)
+    return <p className="mt-3 text-center text-sm text-[var(--dim)]">Baaki pairs dekhe ja rahe hain…</p>;
+  if (!better.checked) return null;
+  const b = better.best;
+  if (!b || !b.tier || b.tier === "kamzor" || !b.direction)
+    return (
+      <p className="mt-3 rounded-xl bg-[var(--surface-2)] px-3 py-3 text-center text-sm font-semibold leading-relaxed">
+        Is waqt {interval} par kisi pair par THEEK setup nahi hai.
+        {b && b.direction ? (
+          <span className="block text-xs font-medium text-[var(--dim)]">
+            Sab se qareeb {pairLabel(b.symbol)} hai, lekin wo bhi KAMZOR hai — thori dair baad dekho.
+          </span>
+        ) : (
+          <span className="block text-xs font-medium text-[var(--dim)]">Thori dair baad dobara dekho.</span>
+        )}
+      </p>
+    );
+  return (
+    <button
+      onClick={() => onOpen(b)}
+      className="mt-3 w-full rounded-xl border-2 px-3 py-3 text-center"
+      style={{ borderColor: "var(--gold)", background: "var(--surface-2)" }}
+    >
+      <span className="block text-[11px] font-bold uppercase tracking-[0.14em] text-[var(--dim)]">
+        Is waqt behtar mauqa
+      </span>
+      <span className="mt-1 flex flex-wrap items-center justify-center gap-2">
+        <span className="font-display text-lg font-bold">{pairLabel(b.symbol)}</span>
+        <span className="font-display text-lg font-bold" style={{ color: dirColorOf(b.direction) }}>
+          {dirWordFor("binary", b.direction)} {b.direction === "BUY" ? "↑" : "↓"}
+        </span>
+        <TierBadge tier={b.tier} />
+      </span>
+      {b.tierStats && (
+        <span className="tnum mt-0.5 block font-mono text-xs text-[var(--dim)]">
+          test mein {b.tierStats.winPct.toFixed(1)}% · isay kholo
+        </span>
+      )}
+    </button>
+  );
+}
+
+/** KAMZOR — direction hai, trade nahi hai. Koi hara rang, koi countdown. */
+function KamzorCard({
+  data, better, onOpen, was,
+}: {
+  data: SignalData; better: BetterPair; onOpen: (row: ScanRow) => void;
+  was?: { tier: Tier | null; direction: Dir | null } | null;
+}) {
+  const d = data.preAlert?.direction ?? data.signal.direction;
+  if (!d) return null;
+  const grey = "#8a94a6";
+  const confirmed = data.status === "confirmed";
+  const nextMs = msOf(data.confirmAt ?? data.entryAt);
+  const changed = was?.tier && was.tier !== "kamzor";
+  return (
+    <section aria-label="Kamzor direction" className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="font-display text-xl font-bold">{pairLabel(data.symbol)}</span>
+        <span className="font-mono text-[11px] uppercase tracking-wide text-[var(--dim)]">
+          Binary {data.interval}{confirmed ? " · candle band ho gayi" : " · candle chal rahi hai"}
+        </span>
+      </div>
+      <div className="mt-3 text-center">
+        <div className="font-display text-5xl font-bold leading-none" style={{ color: grey }}>
+          {dirWordFor("binary", d)} {d === "BUY" ? "↑" : "↓"}
+        </div>
+        <div className="mt-2.5 flex justify-center"><TierBadge tier="kamzor" big /></div>
+        <p className="mx-auto mt-3 max-w-md rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-3 text-base font-bold leading-relaxed">
+          {changed
+            ? `${TIER_META[was.tier as Tier].word} tha, candle beech mein band hui — ab KAMZOR hai. Ye trade chhor do.`
+            : "KAMZOR — is par trade mat lo."}
+          {data.tierStats && (
+            <span className="mt-1 block text-sm font-medium text-[var(--dim)]">
+              Test mein ye {data.tierStats.winPct.toFixed(1)}% tha ({data.tierStats.n.toLocaleString("en-US")} candles),
+              yani payout ke baad nuqsan hai.
+            </span>
+          )}
+        </p>
+        {!confirmed && Number.isFinite(nextMs) && (
+          <p className="mt-2.5 text-sm text-[var(--dim)]">
+            Agli candle <span className="tnum font-mono font-semibold text-[var(--text)]">{fmtClock(new Date(nextMs).toISOString())}</span> par.
+            Setup aksar candle ke aakhri hisse mein banta hai, to wahin dobara GENERATE karo.
+          </p>
+        )}
+      </div>
+      <BetterPairLine better={better} interval={data.interval} onOpen={onOpen} />
+      <Tafseel>
+        {data.signal.checks.map((c) => (
+          <p key={c.label} className="text-[var(--dim)]">· {c.label}</p>
+        ))}
+        {data.warnings.map((w) => <p key={w} className="text-xs" style={{ color: "var(--wait)" }}>⚠ {w}</p>)}
+        {data.tierStats?.scope && <p className="text-xs text-[var(--dim)]">Darjay ka naap: {data.tierStats.scope}.</p>}
+        <BacktestLine data={data} mode="binary" />
+      </Tafseel>
+    </section>
+  );
+}
+
 function PreAlertCard({
   data, now, phase, error, onManualConfirm,
 }: {
@@ -2003,10 +2269,12 @@ function PreAlertCard({
         <div className="mt-3 text-center">
           <div className="font-display text-4xl font-bold tracking-wide" style={{ color: "var(--wait)" }}>TAYYAR RAHO</div>
           {d && (
-            <div className="font-display mt-1 text-3xl font-bold" style={{ color: "var(--wait)" }}>
+            <div className="font-display mt-1 text-4xl font-bold" style={{ color: tierDirColor(data.tier, d) }}>
               {dirWordFor("binary", d)} ({upDownOf(d)}) {d === "BUY" ? "↑" : "↓"} ?
             </div>
           )}
+          {data.tier && <div className="mt-2.5 flex justify-center"><TierBadge tier={data.tier} big /></div>}
+          <div className="mt-2"><TierLine tier={data.tier} stats={data.tierStats} interval={data.interval} /></div>
           <div className="tnum mt-3 font-mono text-5xl font-bold leading-none" role="timer">
             {Number.isFinite(confirmMs) ? fmtCountdown(confirmMs - now) : "—"}
           </div>
@@ -2017,11 +2285,17 @@ function PreAlertCard({
           <p className="mt-3 rounded-xl border px-3 py-2.5 text-base font-bold" style={{ borderColor: "var(--wait)", color: "var(--wait)" }}>
             Confirm honay tak trade MAT lagao
           </p>
-          {prep != null && prep > 0 && (
+          {data.intervalSec >= 900 && Number.isFinite(confirmMs) ? (
+            <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[var(--dim)]">
+              Ye {data.interval} ki candle hai aur abhi chal rahi hai. Confirmation{" "}
+              <strong className="tnum font-mono text-[var(--text)]">{fmtClock(new Date(confirmMs).toISOString())}</strong>{" "}
+              par aayegi, candle band honay par — itni dair mein candle kahin bhi band ho sakti hai, aur darja
+              badal bhi sakta hai. Screen khuli rakho, trade abhi mat lagao.
+            </p>
+          ) : prep != null && prep > 0 ? (
             <p className="mt-2 text-xs text-[var(--dim)]">Broker par pair aur expiry abhi set kar lo — confirmation entry ke saath hi aayegi.</p>
-          )}
+          ) : null}
         </div>
-        <div className="mt-3"><StrategiesAgreed data={data} muted compact /></div>
         {phase === "checking" && (
           <p className="mt-3 rounded-xl bg-[var(--surface-2)] px-3 py-3 text-center font-display font-bold" style={{ color: "var(--wait)" }} role="status">
             Confirm check ho raha hai…
@@ -2038,6 +2312,8 @@ function PreAlertCard({
             {a?.confirmIf && <p><strong style={{ color: "var(--buy)" }}>Confirm kab hoga: </strong>{a.confirmIf}</p>}
             {a?.cancelIf && <p><strong style={{ color: "var(--sell)" }}>Cancel kab hoga: </strong>{a.cancelIf}</p>}
             {a?.reason && <p className="text-[var(--dim)]">{a.reason}</p>}
+            {data.warnings.map((w) => <p key={w} className="text-xs" style={{ color: "var(--wait)" }}>⚠ {w}</p>)}
+            {data.tierStats?.scope && <p className="text-xs text-[var(--dim)]">Darjay ka naap: {data.tierStats.scope}.</p>}
             <StrategiesAgreed data={data} muted />
           </Tafseel>
         )}
@@ -2053,8 +2329,10 @@ function CancelledCard({ data, note, mode }: { data: SignalData; note: string | 
       <span className="font-display text-xl font-bold">{pairLabel(data.symbol)}</span>
       <div className="mt-4 text-center">
         <div className="text-4xl" aria-hidden="true">🛡️</div>
-        <div className="font-display mt-1 text-3xl font-bold">SIGNAL CANCEL</div>
-        <p className="mt-1.5 text-base font-medium">Candle ne confirm nahi kiya — <span style={{ color: "var(--buy)" }}>paisa bacha.</span></p>
+        <div className="font-display mt-1 text-3xl font-bold">
+          {data.reasonCode === "news_blackout" ? "NEWS AA GAYI" : data.reasonCode === "session_excluded" ? "ROLLOVER" : "TRADE RUK GAYI"}
+        </div>
+        <p className="mt-1.5 text-base font-medium">Beech mein rukawat aa gayi — <span style={{ color: "var(--buy)" }}>paisa bacha.</span></p>
         {(note ?? data.reason) && <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[var(--dim)]">{note ?? data.reason}</p>}
         <p className="mt-3 text-sm text-[var(--dim)]">
           {data.retryHint ?? "Agli candle par dobara GENERATE SIGNAL dabao."}
@@ -2065,34 +2343,65 @@ function CancelledCard({ data, note, mode }: { data: SignalData; note: string | 
   );
 }
 
-function NoTradeCard({ data, mode, now }: { data: SignalData; mode: SignalMode; now: number }) {
+function NoTradeCard({
+  data, mode, now, better, onOpen,
+}: {
+  data: SignalData; mode: SignalMode; now: number;
+  better?: BetterPair; onOpen?: (row: ScanRow) => void;
+}) {
   const boundary = Math.ceil((now + 1) / (data.intervalSec * 1000)) * data.intervalSec * 1000;
   const retry = data.retryAt ?? (data.stale ? null : new Date(boundary).toISOString());
+  // NO TRADE sirf do jagah bacha hai: market band, ya data nahi aaya. Baqi
+  // sab ka apna naam hai, kyunke "market saaf nahi hai" member ko kuch
+  // nahi batata aur bot ko toota hua dikhata hai.
+  const title =
+    data.reasonCode === "market_closed" || data.stale ? "NO TRADE"
+    : data.reasonCode === "session_excluded" ? "ROLLOVER"
+    : data.reasonCode === "data_unreliable" ? "IS PAIR PAR NAHI"
+    : data.reasonCode === "low_volatility" ? "VOLATILITY KAM HAI"
+    : mode === "forex" ? "ABHI PLAN NAHI BANA"
+    : "NO TRADE";
+  const sub =
+    data.reasonCode === "market_closed" || data.stale ? "Market band hai"
+    : data.reasonCode === "session_excluded" ? "Is waqt forex ka signal nahi banta"
+    : data.reasonCode === "data_unreliable" ? "Feed is pair par bharosay ke qabil nahi"
+    : mode === "forex" ? "Is candle par saaf setup nahi hai"
+    : "Data nahi aaya";
   return (
-    <section aria-label="No trade" className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+    <section aria-label={title} className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <span className="font-display text-xl font-bold">{pairLabel(data.symbol)}</span>
         <span className="font-mono text-[11px] uppercase tracking-wide text-[var(--dim)]">{mode === "forex" ? `Forex ${data.interval}` : `Binary ${data.interval}`}</span>
       </div>
       <div className="mt-4 text-center">
-        <div className="font-display text-4xl font-bold text-[var(--dim)]">NO TRADE</div>
-        <p className="mt-1 text-base font-semibold">Market saaf nahi hai</p>
+        <div className="font-display text-3xl font-bold leading-tight text-[var(--dim)]">{title}</div>
+        <p className="mt-1 text-base font-semibold">{sub}</p>
         {data.reason && <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[var(--dim)]">{data.reason}</p>}
         <p className="mt-3 text-sm">
-          {data.retryHint ?? (data.stale ? "Market khulne par dobara dekho." : "Agli candle band honay par dobara dekho.")}
-          {retry && (
+          {data.retryHint ?? (data.stale ? "Market khulne par dobara dekho — crypto 24/7 khula hai." : "Agli candle band honay par dobara dekho.")}
+          {retry && !data.stale && (
             <span className="tnum ml-1 font-mono font-bold" style={{ color: "var(--gold-bright)" }}>
               {fmtClock(retry)} · {fmtCountdown(msOf(retry) - now)}
             </span>
           )}
         </p>
       </div>
+      {mode === "binary" && onOpen && (
+        <BetterPairLine better={better ?? null} interval={data.interval} onOpen={onOpen} />
+      )}
+      {mode === "forex" && data.backtest.note && (
+        <Tafseel><p className="text-xs leading-relaxed text-[var(--dim)]">{data.backtest.note}</p></Tafseel>
+      )}
     </section>
   );
 }
 
-function NewsBlackoutCard({ data, mode, now }: { data: SignalData; mode: SignalMode; now: number }) {
-  void mode;
+function NewsBlackoutCard({
+  data, mode, now, better, onOpen,
+}: {
+  data: SignalData; mode: SignalMode; now: number;
+  better?: BetterPair; onOpen?: (row: ScanRow) => void;
+}) {
   const n = data.news;
   const safeMs = msOf(n?.safeAt ?? data.retryAt);
   return (
@@ -2116,6 +2425,7 @@ function NewsBlackoutCard({ data, mode, now }: { data: SignalData; mode: SignalM
           )}
           <p className="mt-2 text-sm text-[var(--dim)]">News par trade leni hai to NEWS panel se lo.</p>
         </div>
+        {mode === "binary" && onOpen && <BetterPairLine better={better ?? null} interval={data.interval} onOpen={onOpen} />}
         {data.reason && <Tafseel><p className="text-[var(--dim)]">{data.reason}</p></Tafseel>}
       </div>
     </section>
@@ -2123,10 +2433,19 @@ function NewsBlackoutCard({ data, mode, now }: { data: SignalData; mode: SignalM
 }
 
 // CONFIRMED binary — pair, BARA CALL/PUT, entry countdown, confidence. Bas.
-function BinaryConfirmed({ data, now, wasPreAlert }: { data: SignalData; now: number; wasPreAlert: boolean }) {
+function BinaryConfirmed({
+  data, now, wasPreAlert, was,
+}: {
+  data: SignalData; now: number; wasPreAlert: boolean;
+  was?: { tier: Tier | null; direction: Dir | null } | null;
+}) {
   const d = data.signal.direction;
   if (!d) return null;
-  const color = dirColorOf(d);
+  // Candle ulti taraf band hui to tayyari dusri taraf ki thi. Direction
+  // chhupana bhi ghalat hai aur bhagte hue ulti trade lagwana bhi, to card
+  // amber ho jata hai aur "LAGAO" nahi kehta.
+  const flipped = was?.direction != null && was.direction !== d;
+  const color = flipped ? "var(--wait)" : dirColorOf(d);
   const word = dirWordFor("binary", d);
   const entryMs = msOf(data.entryAt);
   const closeMs = msOf(data.nextCandleAt);
@@ -2146,7 +2465,7 @@ function BinaryConfirmed({ data, now, wasPreAlert }: { data: SignalData; now: nu
         <div className="flex flex-wrap items-center justify-between gap-2">
           <span className="font-display text-xl font-bold">{pairLabel(data.symbol)}</span>
           <span className="rounded-full px-2.5 py-1 font-mono text-[11px] font-bold uppercase tracking-wide text-white" style={{ background: color }}>
-            ✓ Confirmed{wasPreAlert ? " · pre-alert" : ""}
+            ✓ Confirmed{wasPreAlert ? " · candle band ho gayi" : ""}
           </span>
         </div>
         <div className="mt-2 flex flex-col items-center text-center">
@@ -2155,12 +2474,25 @@ function BinaryConfirmed({ data, now, wasPreAlert }: { data: SignalData; now: nu
           <div className="mt-2 rounded-full px-3 py-1 text-sm font-bold uppercase tracking-wide text-white" style={{ background: color }}>
             {upDownOf(d)} {d === "BUY" ? "↑" : "↓"} · Expiry {expiryLabel(data.interval)}
           </div>
+          {data.tier && <div className="mt-2.5"><TierBadge tier={data.tier} big /></div>}
         </div>
+        <div className="mt-2"><TierLine tier={data.tier} stats={data.tierStats} interval={data.interval} /></div>
+        {was?.tier && data.tier && was.tier !== data.tier && !flipped && (
+          <p className="mt-2 text-center text-sm font-semibold" style={{ color: "var(--wait)" }}>
+            Candle band honay par darja {TIER_META[was.tier].word} se {TIER_META[data.tier].word} ho gaya.
+          </p>
+        )}
+        {flipped && (
+          <p className="mx-auto mt-3 max-w-md rounded-xl border px-3 py-3 text-center text-sm font-bold leading-relaxed" style={{ borderColor: "var(--wait)", color: "var(--wait)" }}>
+            Candle ulti taraf band hui hai — tumhari tayyari {was?.direction === "BUY" ? "CALL" : "PUT"} ki thi.
+            Jaldi mein ulti trade mat lagao, ye trade chhorna behtar hai.
+          </p>
+        )}
 
         {data.stale ? (
           <p className="mt-4 text-center text-sm font-semibold" style={{ color: "var(--wait)" }}>Market band hai — khulne par naya signal lo.</p>
         ) : Number.isFinite(entryMs) ? (
-          <div className="mt-4 rounded-[var(--radius)] px-3 py-3.5 text-center" style={{ background: inCandle && data.stillTradeable !== false ? color : "var(--surface-2)" }} role="status" aria-live="polite">
+          <div className="mt-4 rounded-[var(--radius)] px-3 py-3.5 text-center" style={{ background: inCandle && !flipped && data.stillTradeable !== false ? color : "var(--surface-2)" }} role="status" aria-live="polite">
             {passed ? (
               <p className="font-display text-lg font-bold">Ye candle band ho gayi — naya signal lo.</p>
             ) : tooLate ? (
@@ -2170,6 +2502,10 @@ function BinaryConfirmed({ data, now, wasPreAlert }: { data: SignalData; now: nu
                   Entry candle ka {data.lateBySeconds ?? ""} second guzar chuka tha jab confirmation aayi. Guzri entry ke peeche bhagna backtest mein nahi tha.
                 </p>
               </div>
+            ) : inCandle && flipped ? (
+              <p className="font-display text-lg font-bold" style={{ color: "var(--wait)" }}>
+                Entry candle khul chuki hai — lekin tayyari ulti thi, is liye chhor do.
+              </p>
             ) : inCandle ? (
               <>
                 <div className="font-display text-3xl font-bold text-white">LAGAO — ABHI</div>
@@ -2190,10 +2526,10 @@ function BinaryConfirmed({ data, now, wasPreAlert }: { data: SignalData; now: nu
           </div>
         ) : null}
 
-        <div className="mt-4"><StrategiesAgreed data={data} compact /></div>
         <Tafseel>
           <StrategiesAgreed data={data} />
           {data.warnings.map((w) => <p key={w} className="text-xs" style={{ color: "var(--wait)" }}>⚠ {w}</p>)}
+          {data.tierStats?.scope && <p className="text-xs text-[var(--dim)]">Darjay ka naap: {data.tierStats.scope}.</p>}
           <BacktestLine data={data} mode="binary" />
           <p className="tnum font-mono text-xs text-[var(--dim)]">
             {data.signal.candleTime ? `signal candle ${fmtClock(data.signal.candleTime)} · ` : ""}
@@ -2525,14 +2861,17 @@ function ForexTicket({ data, now }: { data: SignalData; now: number }) {
           </div>
         )}
 
-        <div className="mt-3"><StrategiesAgreed data={data} compact /></div>
+        <p className="mt-3 rounded-xl border px-3 py-2.5 text-sm leading-relaxed" style={{ borderColor: "var(--wait)", color: "var(--wait)" }}>
+          Saaf baat: backtest mein ye plan {tf} par spread ke baad munafa nahi deta tha. Size chhota rakho aur SL
+          hamesha lagao — number "Aur tafseel" mein hai.
+        </p>
         <PositionCalculator symbol={data.symbol} plan={plan} />
 
         <Tafseel>
           {plan.reason && <p>{plan.reason}</p>}
           <p><span className="font-bold" style={{ color: "var(--sell)" }}>Invalidation: </span>{invalidation}</p>
-          <StrategiesAgreed data={data} />
-          <BacktestLine data={data} mode="forex" />
+          {data.warnings.map((w) => <p key={w} className="text-xs" style={{ color: "var(--wait)" }}>⚠ {w}</p>)}
+          {data.backtest.note && <p className="text-xs leading-relaxed text-[var(--dim)]">{data.backtest.note}</p>}
         <ol className="mt-3 list-decimal space-y-1 pl-5 text-sm leading-relaxed text-[var(--dim)]">
           <li>Broker par {pairLabel(data.symbol)} kholo, lot size upar wala rakho.</li>
           <li>
@@ -3223,532 +3562,343 @@ function NewsPanel({ accessKey, deviceId, demoData }: { accessKey: string; devic
 }
 
 // ---------------------------------------------------------------------------
-// OTC panel. Broker ke chart ki aakhri candles tap se daalo, pattern engine
-// agli candle ka signal deta hai, aur result log mein WIN/LOSS note hota hai.
-// Koi live price nahi dikhaya jata — input tumhara apna chart hai, is liye
-// jo dikhta hai wo asal hai.
+// OTC panel — candles backend khud laata hai.
+//
+// Pehle yahan member chart ki candles haath se tap karta tha. Wo poora
+// concept gaya: ab pair aur timeframe chuno, GENERATE dabao, aur server
+// OTCharts ke Quotex book se asal candles la kar signal deta hai
+// (server/src/otc-feed.ts). Broker ka koi login ya session is mein nahi
+// hai, sirf feed ki apni key hai.
+//
+// Teen baatein is panel par sakht hain:
+//   - Ek GENERATE, ek request. Panel kabhi poll nahi karta, kyunke feed ki
+//     request quota hai aur poll karta panel usay kha jayega. Countdown
+//     sirf phone ki ghari hai, network nahi.
+//   - Koi percentage nahi. In tareeqon ka asal OTC candles par test abhi
+//     hua hi nahi, aur live market ke numbers yahan lagana jhoot hoga.
+//   - Key na ho, pair band ho, feed purani ho ya candles mein khaali jagah
+//     ho to direction nahi banti. Nakli signal kabhi nahi.
 // ---------------------------------------------------------------------------
 
+// server/src/otc-feed.ts ki OTC_PAIRS wali hi list. Azan ki hidayat par
+// abhi available paanch pairs sab se oopar hain aur un par star hai, taake
+// member ko foran pata chalay ke signal kahan se aayega.
+const OTC_AVAILABLE = new Set([
+  "EUR/USD OTC", "GBP/USD OTC", "USD/JPY OTC", "AUD/USD OTC", "BTC/USD OTC",
+]);
 const OTC_PAIRS = [
-  "EUR/USD OTC", "GBP/USD OTC", "USD/JPY OTC", "AUD/USD OTC", "EUR/JPY OTC",
-  "USD/CHF OTC", "NZD/USD OTC", "GBP/JPY OTC", "EUR/GBP OTC", "USD/CAD OTC",
-  "Gold OTC", "BTC/USD OTC",
+  "EUR/USD OTC", "GBP/USD OTC", "USD/JPY OTC", "AUD/USD OTC", "BTC/USD OTC",
+  "EUR/JPY OTC", "USD/CHF OTC", "NZD/USD OTC", "GBP/JPY OTC", "EUR/GBP OTC",
+  "USD/CAD OTC", "Gold OTC", "USD/PKR OTC", "USD/INR OTC", "USD/BDT OTC",
+  "USD/NGN OTC", "BRL/USD OTC", "AUD/CAD OTC", "AUD/JPY OTC", "EUR/CAD OTC",
 ] as const;
 
-type OtcCandle = { g: boolean; size: 1 | 2 | 3; wick: "none" | "up" | "down" };
-type OtcPattern = { dir: Dir; weight: number; label: string };
-type OtcResult = {
-  direction: Dir | null;
-  patterns: OtcPattern[];
-  upScore: number;
-  downScore: number;
-  confidence: "Kamzor" | "Theek" | "Mazboot" | null;
-  minuteNote: string;
-};
-type OtcLogEntry = {
-  id: string;
-  time: string;
+type OtcData = {
   pair: string;
-  direction: Dir;
-  confidence: string;
-  patterns: string[];
-  result: "WIN" | "LOSS" | null;
+  interval: string;
+  intervalSec: number;
+  state: "SIGNAL" | "NO_SETUP" | "CLOSED" | "NOT_CONNECTED" | "ERROR";
+  message: string | null;
+  detail: string | null;
+  direction: Dir | null;
+  provisional: boolean;
+  entryAt: string | null;
+  price: number | null;
+  priceDecimals: number;
+  payout: number | null;
+  source: string | null;
+  candleCount: number;
+  fired: { name: string; direction: Dir; reason: string }[];
+  candles: Candle[];
+  note: string | null;
 };
 
-// Pattern engine — har pattern ka wazan aur wajah screen par dikhti hai.
-// Confidence pattern ki tadaad aur farq se banti hai; koi banaya hua % nahi,
-// kyunke in patterns ka koi naapa hua backtest hamare paas nahi hai.
-function otcEngine(candles: OtcCandle[], now: number): OtcResult {
-  const patterns: OtcPattern[] = [];
-  const n = candles.length;
-  const last = candles[n - 1];
-  const prev = candles[n - 2];
-  const add = (dir: Dir, weight: number, label: string) => patterns.push({ dir, weight, label });
-  const dirOf = (c: OtcCandle): Dir => (c.g ? "BUY" : "SELL");
-  const opp = (d: Dir): Dir => (d === "BUY" ? "SELL" : "BUY");
-  const minute = new Date(now).getMinutes();
-  const minuteNote = `Minute :${String(minute).padStart(2, "0")} — minute-pattern ka koi saboot nahi, is liye score mein nahi gina gaya.`;
-  if (!last || n < 5) return { direction: null, patterns, upScore: 0, downScore: 0, confidence: null, minuteNote };
-
-  // Cumulative level proxy: candle bodies ko jod kar takhmini price path.
-  const body = (c: OtcCandle) => (c.size === 1 ? 1 : c.size === 2 ? 2 : 3.2);
-  const closes: number[] = [];
-  let level = 0;
-  for (const c of candles) {
-    level += (c.g ? 1 : -1) * body(c);
-    closes.push(level);
-  }
-
-  // 1) Streak
-  let streak = 1;
-  for (let i = n - 2; i >= 0 && candles[i]?.g === last.g; i--) streak++;
-  const streakCandles = candles.slice(n - streak);
-  const bodies = streakCandles.map(body);
-  const shrinking = streak >= 3 && (bodies[bodies.length - 1] ?? 0) < (bodies[0] ?? 0);
-  // Fade family hi wazan leti hai (ml/otc-patterns.md): asal market par
-  // trend-follow har shakal mein haara, stretched candle ko fade karna hi
-  // 50% se upar nikla. Is liye 3 ki streak bhi halka fade hai, momentum nahi.
-  if (streak >= 5) add(opp(dirOf(last)), 3, `${streak} candles lagatar ${last.g ? "green" : "red"} — thakan (exhaustion), palatne ka chance`);
-  else if (streak === 4) add(opp(dirOf(last)), 2, `4 candles lagatar ${last.g ? "green" : "red"} — streak lambi ho gayi hai`);
-  else if (streak === 3 && shrinking) add(opp(dirOf(last)), 1.5, "3 candles ek taraf lekin bodies chhoti hoti ja rahi hain — zor khatam ho raha hai");
-  else if (streak === 3) add(opp(dirOf(last)), 1, "3 candles lagatar ek taraf — halka fade, is se zyada kuch nahi");
-
-  // 2) Rejection wick (pin bar)
-  if (last.wick === "up") add("SELL", last.size === 1 ? 2.5 : 2, `Aakhri candle par lambi upar wick${last.size === 1 ? " aur chhoti body (pin bar)" : ""} — upar se rejection`);
-  if (last.wick === "down") add("BUY", last.size === 1 ? 2.5 : 2, `Aakhri candle par lambi neeche wick${last.size === 1 ? " aur chhoti body (pin bar)" : ""} — neeche se rejection`);
-
-  // 2b) Bari candle ka fade — asal market par naapa hua pattern
-  const priorSizes = candles.slice(0, -1).map((c) => c.size);
-  const typical = priorSizes.length ? priorSizes.reduce((a, b) => a + b, 0) / priorSizes.length : 2;
-  if (last.size === 3 && typical <= 2.2 && streak >= 2)
-    add(opp(dirOf(last)), 1.5, "Aakhri candle aam se bohat bari hai aur move ke aakhir mein aayi hai — aisi candle aksar kuch wapas deti hai");
-
-  // 3) Engulfing proxy
-  if (prev && last.g !== prev.g && last.size === 3 && prev.size <= 2)
-    add(dirOf(last), 2, `Bari ${last.g ? "green" : "red"} candle ne pichli candle ko nigal liya — engulfing`);
-  else if (prev && last.g !== prev.g && last.size > prev.size)
-    add(dirOf(last), 1, "Ulti candle pichli se bari hai — direction badalne ka ishara");
-
-  // 4) Doji / indecision bari move ke baad
-  if (prev && last.size === 1 && prev.size === 3 && last.wick === "none")
-    add(opp(dirOf(prev)), 1, "Bari candle ke baad chhoti candle — rukawat, palat sakta hai");
-
-  // Alternation, do-do ke jore aur chhota-pullback-continuation yahan jaan
-  // boojh kar nahi hain: test mein rangon ke aise sequence ka koi saboot nahi
-  // mila, aur trend-follow haara tha. MHI bhi wazan nahi leti — mashhoor naam
-  // hai, lekin naapne par sikka nikli (us ki 88-90% martingale ki ginti hai).
-
-  // 8) Repeated level proxy: wahi level bar bar touch + rejection
-  const lastClose = closes[n - 1] ?? 0;
-  const prior = closes.slice(0, -1);
-  const hi = Math.max(...prior);
-  const lo = Math.min(...prior);
-  const touchesHi = prior.filter((x) => x >= hi - 1).length;
-  const touchesLo = prior.filter((x) => x <= lo + 1).length;
-  if (lastClose >= hi - 1 && touchesHi >= 2 && last.wick === "up")
-    add("SELL", 2, "Price wahi upar wala level bar bar chhu kar wapas aa rahi hai, wick bhi hai");
-  if (lastClose <= lo + 1 && touchesLo >= 2 && last.wick === "down")
-    add("BUY", 2, "Price wahi neeche wala level bar bar chhu kar wapas aa rahi hai, wick bhi hai");
-
-  // 9) Rang ka tawazun (mean reversion, halka wazan)
-  const ten = candles.slice(-10);
-  const greens = ten.filter((c) => c.g).length;
-  if (ten.length === 10 && greens >= 8) add("SELL", 1, `Aakhri 10 mein ${greens} green — tawazun ke hisaab se red ka chance`);
-  if (ten.length === 10 && greens <= 2) add("BUY", 1, `Aakhri 10 mein ${10 - greens} red — tawazun ke hisaab se green ka chance`);
-
-  const upScore = patterns.filter((p) => p.dir === "BUY").reduce((s, p) => s + p.weight, 0);
-  const downScore = patterns.filter((p) => p.dir === "SELL").reduce((s, p) => s + p.weight, 0);
-  const diff = Math.abs(upScore - downScore);
-  const winner = upScore > downScore ? "BUY" : downScore > upScore ? "SELL" : null;
-  const agreeing = winner ? patterns.filter((p) => p.dir === winner).length : 0;
-  if (!winner || diff < 1) return { direction: null, patterns, upScore, downScore, confidence: null, minuteNote };
-  const confidence = diff >= 3.5 && agreeing >= 3 ? "Mazboot" : diff >= 2 ? "Theek" : "Kamzor";
-  return { direction: winner, patterns, upScore, downScore, confidence, minuteNote };
+function normOtc(rawIn: unknown): OtcData | null {
+  const r = asObj(rawIn);
+  if (!hasKeys(r)) return null;
+  const state = pStr(r, "state");
+  return {
+    pair: pStr(r, "pair") ?? "",
+    interval: normInterval(pick(r, "interval")),
+    intervalSec: pNum(r, "intervalSec") ?? 60,
+    state: (["SIGNAL", "NO_SETUP", "CLOSED", "NOT_CONNECTED", "ERROR"].includes(state ?? "")
+      ? state
+      : "ERROR") as OtcData["state"],
+    message: pStr(r, "message"),
+    detail: pStr(r, "detail"),
+    direction: parseDir(pick(r, "direction")),
+    provisional: pBool(r, "provisional") ?? false,
+    entryAt: pIso(r, "entryAt"),
+    price: pNum(r, "price"),
+    priceDecimals: pNum(r, "priceDecimals") ?? 5,
+    payout: pNum(r, "payout"),
+    source: pStr(r, "source"),
+    candleCount: pNum(r, "candleCount") ?? 0,
+    fired: pArr(r, "fired")
+      .map((x) => {
+        const o = asObj(x);
+        const d = parseDir(pick(o, "direction"));
+        const name = pStr(o, "name");
+        return d && name ? { name, direction: d, reason: pStr(o, "reason") ?? "" } : null;
+      })
+      .filter((x): x is OtcData["fired"][number] => x != null),
+    candles: pArr(r, "candles")
+      .map((c) => {
+        const o = asObj(c);
+        const [t, op, h, l, cl] = [pNum(o, "t"), pNum(o, "o"), pNum(o, "h"), pNum(o, "l"), pNum(o, "c")];
+        return t != null && op != null && h != null && l != null && cl != null ? { t, o: op, h, l, c: cl } : null;
+      })
+      .filter((c): c is Candle => c != null),
+    note: pStr(r, "note"),
+  };
 }
 
-function OtcStrip({ candles }: { candles: OtcCandle[] }) {
-  const W = 640;
-  const H = 190;
-  const slots = Math.max(10, candles.length);
-  const step = W / slots;
-  const body = (c: OtcCandle) => (c.size === 1 ? 1 : c.size === 2 ? 2 : 3.2);
-  let level = 0;
-  const drawn = candles.map((c) => {
-    const open = level;
-    level += (c.g ? 1 : -1) * body(c);
-    const close = level;
-    const wickTop = Math.max(open, close) + (c.wick === "up" ? 1.8 : 0.25);
-    const wickBot = Math.min(open, close) - (c.wick === "down" ? 1.8 : 0.25);
-    return { c, open, close, wickTop, wickBot };
-  });
-  const hi = Math.max(2, ...drawn.map((d) => d.wickTop));
-  const lo = Math.min(-2, ...drawn.map((d) => d.wickBot));
-  const y = (v: number) => 12 + ((hi - v) / (hi - lo)) * (H - 24);
+/** Aakhri candles, jo feed ne dein. Koi candle ghari nahi jati. */
+function OtcCandles({ candles, provisional }: { candles: Candle[]; provisional: boolean }) {
+  const cs = candles.slice(-36);
+  if (cs.length < 2) return null;
+  const hi = Math.max(...cs.map((c) => c.h));
+  const lo = Math.min(...cs.map((c) => c.l));
+  const span = hi - lo || 1;
+  const W = 360;
+  const H = 120;
+  const step = W / cs.length;
+  const y = (v: number) => 6 + ((hi - v) / span) * (H - 12);
   return (
-    <svg viewBox={`0 0 ${W} ${H}`} className="w-full" role="img" aria-label={`${candles.length} candles ka chart`}>
-      {[0.25, 0.5, 0.75].map((f) => (
-        <line key={f} x1={0} x2={W} y1={H * f} y2={H * f} stroke="var(--border)" strokeWidth={0.6} strokeDasharray="2 5" />
-      ))}
-      {Array.from({ length: slots - candles.length }).map((_, i) => (
-        <rect
-          key={`e${i}`}
-          x={(candles.length + i) * step + step * 0.22}
-          y={H / 2 - 14}
-          width={step * 0.56}
-          height={28}
-          rx={3}
-          fill="none"
-          stroke="var(--border)"
-          strokeDasharray="4 4"
-        />
-      ))}
-      {drawn.map((d, i) => {
+    <svg viewBox={`0 0 ${W} ${H}`} className="mt-3 w-full rounded-xl border border-[var(--border)] bg-[var(--surface-2)]" role="img" aria-label={`Aakhri ${cs.length} OTC candles`}>
+      {cs.map((c, i) => {
+        const up = c.c >= c.o;
+        const col = up ? "var(--buy)" : "var(--sell)";
         const x = i * step + step / 2;
-        const col = d.c.g ? "var(--buy)" : "var(--sell)";
-        const top = y(Math.max(d.open, d.close));
-        const h = Math.max(4, Math.abs(y(d.open) - y(d.close)));
-        const isLast = i === drawn.length - 1;
+        const bw = Math.max(2, step * 0.62);
+        const lastOne = provisional && i === cs.length - 1;
         return (
-          <g key={i}>
-            <line x1={x} x2={x} y1={y(d.wickTop)} y2={y(d.wickBot)} stroke={col} strokeWidth={isLast ? 3 : 2} />
+          <g key={c.t} opacity={lastOne ? 0.55 : 1}>
+            <line x1={x} x2={x} y1={y(c.h)} y2={y(c.l)} stroke={col} strokeWidth="1" />
             <rect
-              x={x - step * 0.3}
-              y={top}
-              width={step * 0.6}
-              height={h}
-              rx={2}
+              x={x - bw / 2}
+              y={y(Math.max(c.o, c.c))}
+              width={bw}
+              height={Math.max(1.5, Math.abs(y(c.o) - y(c.c)))}
               fill={col}
-              stroke={isLast ? "#ffffff" : "none"}
-              strokeWidth={isLast ? 2 : 0}
+              strokeDasharray={lastOne ? "2 1.5" : undefined}
+              stroke={lastOne ? "var(--gold)" : "none"}
             />
           </g>
         );
       })}
-      {drawn.length > 0 && (
-        <text x={W - 4} y={14} fontSize={12} fontWeight={700} fill="var(--dim)" fontFamily="var(--font-mono)" textAnchor="end">
-          safed border = aakhri candle
-        </text>
-      )}
     </svg>
   );
 }
 
-const OTC_LOG_KEY = "azan-otc-signal-log-v1";
-
-function OtcPanel({ demo }: { demo: { pair: string; candles: OtcCandle[]; log: OtcLogEntry[] } | null }) {
-  const [pair, setPair] = useState<string>(demo?.pair ?? OTC_PAIRS[0]);
-  const [candles, setCandles] = useState<OtcCandle[]>(demo?.candles ?? []);
-  const [size, setSize] = useState<1 | 2 | 3>(2);
-  const [wick, setWick] = useState<OtcCandle["wick"]>("none");
-  const [signal, setSignal] = useState<(OtcResult & { at: number; entryAt: number; logId: string | null }) | null>(() =>
-    demo ? { ...otcEngine(demo.candles, Date.now()), at: Date.now(), entryAt: Math.ceil((Date.now() + 1) / 60000) * 60000, logId: demo.log[0]?.result == null ? (demo.log[0]?.id ?? null) : null } : null,
-  );
-  const [log, setLog] = useState<OtcLogEntry[]>(() => {
-    if (demo) return demo.log;
-    try {
-      const raw = window.localStorage.getItem(OTC_LOG_KEY);
-      const parsed = raw ? (JSON.parse(raw) as OtcLogEntry[]) : [];
-      return Array.isArray(parsed) ? parsed : [];
-    } catch {
-      return [];
-    }
-  });
-  const [confirmClear, setConfirmClear] = useState(false);
+function OtcPanel({ accessKey, deviceId }: { accessKey: string; deviceId: string }) {
+  const [pair, setPair] = useState<string>(OTC_PAIRS[0]);
+  const [interval, setIntervalSel] = useState<string>("1m");
+  const [data, setData] = useState<OtcData | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
+  // Sirf ghari hai. Network par koi request is se nahi jati.
   useEffect(() => {
     const id = window.setInterval(() => setNow(Date.now()), 1000);
     return () => window.clearInterval(id);
   }, []);
 
-  const saveLog = (next: OtcLogEntry[]) => {
-    setLog(next);
-    if (!demo) {
-      try {
-        window.localStorage.setItem(OTC_LOG_KEY, JSON.stringify(next.slice(0, 200)));
-      } catch {
-        /* storage band ho to log sirf is session ka rahega */
-      }
-    }
-  };
-  const addCandle = (g: boolean) => {
-    setCandles((cs) => [...cs, { g, size, wick }].slice(-15));
-    setSize(2);
-    setWick("none");
+  const generate = async () => {
+    if (busy) return;
+    setBusy(true);
+    setError(null);
     try {
-      navigator.vibrate?.(12);
+      const r = await callRaw("getOtcSignal", { pair, interval, key: accessKey, deviceId });
+      if (r.status >= 500) throw new Error(`Server se jawab nahi mila (HTTP ${r.status}).`);
+      const d = normOtc(pick(r.body, "data"));
+      if (r.body.ok !== true || !d) {
+        setError(pStr(r.body, "error", "message") ?? "OTC signal nahi mila. Dobara try karo.");
+        setData(null);
+      } else {
+        setData(d);
+      }
     } catch {
-      /* vibration optional */
+      setError("OTC signal nahi mila — internet check karke dobara try karo.");
+      setData(null);
+    } finally {
+      setBusy(false);
     }
   };
-  const generate = () => {
-    const at = Date.now();
-    const r = otcEngine(candles, at);
-    const entryAt = Math.ceil((at + 1) / 60000) * 60000;
-    let logId: string | null = null;
-    if (r.direction) {
-      logId = `otc-${at}`;
-      saveLog([
-        {
-          id: logId,
-          time: new Date(entryAt).toISOString(),
-          pair,
-          direction: r.direction,
-          confidence: r.confidence ?? "Kamzor",
-          patterns: r.patterns.filter((p) => p.dir === r.direction).map((p) => p.label),
-          result: null,
-        },
-        ...log,
-      ]);
-    }
-    setSignal({ ...r, at, entryAt, logId });
-  };
-  const markResult = (id: string, result: "WIN" | "LOSS") =>
-    saveLog(log.map((e) => (e.id === id ? { ...e, result } : e)));
 
-  const decided = log.filter((e) => e.result != null);
-  const wins = decided.filter((e) => e.result === "WIN").length;
-  const winPct = decided.length ? Math.round((wins / decided.length) * 100) : null;
-  const pending = signal?.logId ? log.find((e) => e.id === signal.logId) : null;
-  const enough = candles.length >= 8;
+  const stale = data != null && (data.pair !== pair || data.interval !== interval);
+  const shown = stale ? null : data;
+  const d = shown?.direction ?? null;
+  const entryMs = msOf(shown?.entryAt);
+  const withDir = d ? (shown?.fired.filter((f) => f.direction === d).length ?? 0) : 0;
+  const against = d ? (shown?.fired.filter((f) => f.direction !== d).length ?? 0) : 0;
 
   return (
     <section aria-label="OTC panel" className="mt-3">
       <div className="gold-card rounded-[var(--radius)] bg-[var(--surface)] p-4">
-        <div className="grid grid-cols-[1.4fr_1fr] gap-3">
-          <div className="relative min-w-0">
-            <label htmlFor="otc-pair" className="gold-label text-sm">OTC Pair</label>
-            <select id="otc-pair" value={pair} onChange={(e) => setPair(e.target.value)} className="dark-select mt-2 font-mono">
-              {OTC_PAIRS.map((p) => (
-                <option key={p} value={p}>{p}</option>
-              ))}
-            </select>
-            <span className="pointer-events-none absolute bottom-3.5 right-4 text-[var(--gold)]" aria-hidden="true">▾</span>
-          </div>
-          <div>
-            <span className="gold-label text-sm">Timeframe</span>
-            <div className="mt-2 rounded-xl border border-[var(--gold-dim)] bg-[var(--surface-2)] px-3 py-3 text-center font-mono font-bold">1 MINUTE</div>
-          </div>
+        <div className="relative">
+          <label htmlFor="otc-pair" className="gold-label text-sm">OTC Pair</label>
+          <select id="otc-pair" value={pair} onChange={(e) => setPair(e.target.value)} className="dark-select mt-2 font-mono">
+            {OTC_PAIRS.map((x) => (
+              <option key={x} value={x}>{OTC_AVAILABLE.has(x) ? `★ ${x}` : x}</option>
+            ))}
+          </select>
+          <span className="pointer-events-none absolute bottom-3.5 right-4 text-[var(--gold)]" aria-hidden="true">▾</span>
         </div>
-
-        <p className="mt-3 text-sm font-semibold">
-          Chart ki aakhri candles daalo, signal lo.{" "}
-          <span className="tnum font-mono" style={{ color: enough ? "var(--buy)" : "var(--wait)" }}>
-            {candles.length}/15
-          </span>
-        </p>
-        <div className="mt-2 rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-2 py-1">
-          <OtcStrip candles={candles} />
-        </div>
-
-        {/* Size + wick: aam candle ke liye kuch na chhuo, sirf rang dabao */}
-        <div className="mt-3 grid grid-cols-3 gap-2" role="group" aria-label="Candle ki size">
-          {([[1, "Chhoti"], [2, "Aam"], [3, "Bari"]] as const).map(([v, label]) => (
-            <button
-              key={v}
-              onClick={() => setSize(v)}
-              aria-pressed={size === v}
-              className="rounded-xl border-2 py-2.5 text-sm font-bold"
-              style={{
-                borderColor: size === v ? "var(--gold)" : "var(--border)",
-                background: size === v ? "var(--surface-2)" : "transparent",
-                color: size === v ? "var(--gold-bright)" : "var(--dim)",
-              }}
-            >
-              <span aria-hidden="true" className="mr-1.5 inline-block w-2 rounded-sm bg-current align-middle" style={{ height: v === 1 ? 7 : v === 2 ? 13 : 19 }} />
-              {label}
-            </button>
-          ))}
-        </div>
-        <div className="mt-2 grid grid-cols-3 gap-2" role="group" aria-label="Lambi wick">
-          {([["none", "Wick nahi"], ["up", "↑ Upar wick"], ["down", "↓ Neeche wick"]] as const).map(([v, label]) => (
-            <button
-              key={v}
-              onClick={() => setWick(v)}
-              aria-pressed={wick === v}
-              className="rounded-xl border px-1 py-2 text-xs font-semibold"
-              style={{
-                borderColor: wick === v ? "var(--gold)" : "var(--border)",
-                background: wick === v ? "var(--surface-2)" : "transparent",
-                color: wick === v ? "var(--gold-bright)" : "var(--dim)",
-              }}
-            >
-              {label}
-            </button>
-          ))}
-        </div>
-
-        <div className="mt-3 grid grid-cols-2 gap-3">
-          <button
-            onClick={() => addCandle(true)}
-            aria-label="Green candle daalo"
-            className="font-display flex h-20 flex-col items-center justify-center gap-1 rounded-2xl text-xl font-bold text-white active:scale-[0.98]"
-            style={{ background: "var(--buy)" }}
-          >
-            <span aria-hidden="true" className="block h-7 w-3.5 rounded-sm bg-white/95" />
-            GREEN
-          </button>
-          <button
-            onClick={() => addCandle(false)}
-            aria-label="Red candle daalo"
-            className="font-display flex h-20 flex-col items-center justify-center gap-1 rounded-2xl text-xl font-bold text-white active:scale-[0.98]"
-            style={{ background: "var(--sell)" }}
-          >
-            <span aria-hidden="true" className="block h-7 w-3.5 rounded-sm bg-white/95" />
-            RED
-          </button>
-        </div>
-        <div className="mt-2.5 flex gap-2">
-          <button
-            onClick={() => setCandles((cs) => cs.slice(0, -1))}
-            disabled={candles.length === 0}
-            className="flex-1 rounded-xl border border-[var(--border)] py-2.5 text-sm font-semibold text-[var(--dim)] disabled:opacity-40"
-          >
-            ↩ Aakhri hatao
-          </button>
-          <button
-            onClick={() => {
-              setCandles([]);
-              setSignal(null);
-            }}
-            disabled={candles.length === 0}
-            className="flex-1 rounded-xl border border-[var(--border)] py-2.5 text-sm font-semibold text-[var(--dim)] disabled:opacity-40"
-          >
-            Sab saaf karo
-          </button>
-        </div>
+        <span className="gold-label mt-3 block text-sm">Expiry</span>
+        <TimeframePicker
+          options={["1m", "5m", "10m", "15m", "30m"]}
+          value={interval}
+          onChange={setIntervalSel}
+          label="OTC expiry"
+        />
         <button
-          onClick={generate}
-          disabled={!enough}
-          className="font-display mt-3 w-full rounded-xl bg-[var(--accent)] py-4 text-lg font-bold tracking-wide text-[var(--on-accent)] disabled:opacity-50"
+          onClick={() => void generate()}
+          disabled={busy}
+          className="font-display mt-3 w-full rounded-xl bg-[var(--accent)] px-2 py-3.5 text-base font-bold leading-tight text-[var(--on-accent)] disabled:opacity-60"
         >
-          {enough ? "SIGNAL NIKALO" : `SIGNAL NIKALO · pehle ${8 - candles.length} candles aur`}
+          {busy ? "CANDLES AA RAHI HAIN…" : "GENERATE SIGNAL"}
         </button>
+        <p className="mt-2 text-center text-xs text-[var(--dim)]">
+          Candles backend khud layega — haath se kuch daalna nahi hai.
+        </p>
+        {stale && (
+          <p className="mt-2 text-center text-sm" style={{ color: "var(--wait)" }}>
+            Selection badal gayi hai — GENERATE SIGNAL dabao.
+          </p>
+        )}
       </div>
 
-      {signal && (
-        <div
-          className="mt-3 rounded-[var(--radius)] border-2 bg-[var(--surface)] p-4"
-          style={{ borderColor: signal.direction ? dirColorOf(signal.direction) : "var(--border)" }}
-        >
-          {signal.direction ? (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-display text-xl font-bold">{pair}</span>
-                <span className="font-mono text-[11px] uppercase tracking-wide text-[var(--dim)]">1m · agli candle</span>
-              </div>
-              <div className="mt-2 text-center">
-                <div className="font-display text-6xl font-bold leading-none" style={{ color: dirColorOf(signal.direction) }}>
-                  {upDownOf(signal.direction)} {signal.direction === "BUY" ? "↑" : "↓"}
-                </div>
-                <p className="tnum mt-2.5 font-mono text-sm text-[var(--dim)]">
-                  entry {fmtClock(new Date(signal.entryAt).toISOString())}
-                  {signal.entryAt > now ? (
-                    <strong className="ml-2 text-lg" style={{ color: dirColorOf(signal.direction) }}>{fmtCountdown(signal.entryAt - now)}</strong>
-                  ) : now - signal.entryAt < 60000 ? (
-                    <strong className="ml-2" style={{ color: "var(--wait)" }}>candle chal rahi hai</strong>
-                  ) : (
-                    <span className="ml-2">candle band ho gayi</span>
-                  )}
-                </p>
-              </div>
-              <div className="mt-3">
-                <ConfidenceBar pct={null} label={signal.confidence} weak={signal.confidence === "Kamzor"} />
-                <p className="tnum mt-1 font-mono text-[11px] text-[var(--dim)]">
-                  patterns {signal.patterns.filter((p) => p.dir === signal.direction).length} is taraf ·{" "}
-                  {signal.patterns.filter((p) => p.dir !== signal.direction).length} khilaf
-                </p>
-              </div>
-              {pending && pending.result == null ? (
-                <div className="mt-4">
-                  <p className="text-center text-sm font-semibold">Candle band ho jaye to result note karo</p>
-                  <div className="mt-2 grid grid-cols-2 gap-3">
-                    <button onClick={() => markResult(pending.id, "WIN")} className="font-display rounded-xl py-3.5 text-lg font-bold text-white" style={{ background: "var(--buy)" }}>
-                      ✓ WIN
-                    </button>
-                    <button onClick={() => markResult(pending.id, "LOSS")} className="font-display rounded-xl py-3.5 text-lg font-bold text-white" style={{ background: "var(--sell)" }}>
-                      ✕ LOSS
-                    </button>
-                  </div>
-                </div>
-              ) : pending?.result ? (
-                <p className="mt-3 text-center text-sm font-semibold" style={{ color: pending.result === "WIN" ? "var(--buy)" : "var(--sell)" }}>
-                  Result note ho gaya: {pending.result} — nayi candle daal kar agla signal lo.
-                </p>
-              ) : null}
-            </>
-          ) : (
-            <div className="text-center">
-              <div className="font-display text-3xl font-bold text-[var(--dim)]">KOI SAAF PATTERN NAHI</div>
-              <p className="mt-1.5 text-sm text-[var(--dim)]">Patterns dono taraf barabar hain — ye candle chhor do.</p>
-            </div>
-          )}
-          <Tafseel label="Kaun se patterns mile">
-            {signal.patterns.length === 0 ? (
-              <p className="text-[var(--dim)]">Koi pattern nahi mila.</p>
-            ) : (
-              <ul className="space-y-1.5">
-                {signal.patterns.map((p, i) => (
-                  <li key={i} className="flex gap-2">
-                    <span className="shrink-0 font-mono text-xs font-bold" style={{ color: dirColorOf(p.dir) }}>
-                      {upDownOf(p.dir)} +{p.weight}
-                    </span>
-                    <span>{p.label}</span>
-                  </li>
-                ))}
-              </ul>
-            )}
-            <p className="text-xs text-[var(--dim)]">{signal.minuteNote}</p>
-            <p className="text-xs text-[var(--dim)]">
-              Koi % nahi dikhaya gaya, kyunke OTC ka naapa hua data hamare paas nahi hai — ye patterns asal market par test hue thay, broker ka OTC generator waisa ho, ye zaroori nahi.
-              Payout 93% ho to barabar rehne ke liye 51.8% win rate chahiye, 85% par 54.1% aur 80% par 55.6%. Recovery (martingale) trade kabhi mat lo: us se &ldquo;win rate&rdquo; barhta hai aur paisa kam hota hai.
-            </p>
-          </Tafseel>
+      {error && (
+        <div className="gold-card mt-3 rounded-[var(--radius)] bg-[var(--surface)] p-6 text-center" role="alert">
+          <p className="font-display text-lg font-bold">Data load nahi hua</p>
+          <p className="mx-auto mt-1 max-w-md text-sm leading-relaxed text-[var(--dim)]">{error}</p>
+          <button onClick={() => void generate()} className="font-display mt-4 rounded-xl bg-[var(--accent)] px-5 py-3 font-bold text-[var(--on-accent)]">
+            DOBARA TRY KARO
+          </button>
         </div>
       )}
 
-      {/* Signal Log — tumhare apne results, yahi asal number hai */}
-      <div className="gold-card mt-3 rounded-[var(--radius)] bg-[var(--surface)] p-4">
-        <div className="flex flex-wrap items-baseline justify-between gap-2">
-          <h3 className="font-display text-lg font-bold" style={{ color: "var(--gold-bright)" }}>Mere Results</h3>
-          {winPct != null && (
-            <span className="tnum font-mono text-sm">
-              Win <strong className="text-2xl" style={{ color: winPctColor(winPct) }}>{winPct}%</strong>
-              <span className="text-[var(--dim)]"> · {wins}W / {decided.length - wins}L</span>
-            </span>
-          )}
+      {!shown && !error && (
+        <div className="gold-card mt-3 rounded-[var(--radius)] bg-[var(--surface)] p-4 text-center">
+          <p className="font-display text-lg font-bold" style={{ color: "var(--gold-bright)" }}>OTC — Quotex ki asal candles</p>
+          <p className="mx-auto mt-1.5 max-w-md text-sm leading-relaxed text-[var(--dim)]">
+            Pair aur expiry chuno, phir GENERATE SIGNAL dabao. Bot usi waqt broker ki candles la kar setup
+            parhay ga. OTC par koi Win% nahi dikhaya jata, kyunke in tareeqon ka asal OTC par test abhi hua
+            hi nahi hai.
+          </p>
         </div>
-        {decided.length > 0 && decided.length < 30 && (
-          <p className="mt-1 text-xs text-[var(--dim)]">Abhi {decided.length} trades hain — 30 ke baad ye % kuch matlab rakhega.</p>
-        )}
-        {log.length === 0 ? (
-          <p className="mt-2 text-sm text-[var(--dim)]">Pehla signal lo, phir WIN/LOSS note karo — tumhara asal Win% yahin bane ga.</p>
-        ) : (
-          <>
-            <ul className="mt-2 divide-y divide-[var(--border)]">
-              {log.slice(0, 12).map((e) => (
-                <li key={e.id} className="flex items-center gap-x-2.5 py-2 text-sm">
-                  <span className="min-w-0 flex-1">
-                    <span className="block font-semibold">{e.pair}</span>
-                    <span className="tnum block font-mono text-[11px] text-[var(--dim)]">{fmtTime(e.time)} · {e.confidence}</span>
-                  </span>
-                  <DirChip d={e.direction} mode="binary" small />
-                  {e.result ? (
-                    <span className="w-12 shrink-0 text-right font-mono text-xs font-bold" style={{ color: e.result === "WIN" ? "var(--buy)" : "var(--sell)" }}>
-                      {e.result}
-                    </span>
-                  ) : (
-                    <span className="flex shrink-0 gap-1">
-                      <button onClick={() => markResult(e.id, "WIN")} aria-label="WIN note karo" className="rounded-md px-2 py-1 font-mono text-[11px] font-bold text-white" style={{ background: "var(--buy)" }}>WIN</button>
-                      <button onClick={() => markResult(e.id, "LOSS")} aria-label="LOSS note karo" className="rounded-md px-2 py-1 font-mono text-[11px] font-bold text-white" style={{ background: "var(--sell)" }}>LOSS</button>
-                    </span>
-                  )}
-                </li>
-              ))}
-            </ul>
-            {confirmClear ? (
-              <div className="mt-3 flex gap-2">
-                <button onClick={() => { saveLog([]); setConfirmClear(false); }} className="flex-1 rounded-xl py-2.5 text-sm font-bold text-white" style={{ background: "var(--sell)" }}>
-                  Haan, log saaf karo
-                </button>
-                <button onClick={() => setConfirmClear(false)} className="flex-1 rounded-xl border border-[var(--border)] py-2.5 text-sm font-semibold">
-                  Rehne do
-                </button>
+      )}
+
+      {shown && shown.state === "SIGNAL" && d && (
+        <section aria-label="OTC signal" className="mt-3 overflow-hidden rounded-[var(--radius)] border-2 bg-[var(--surface)] p-4" style={{ borderColor: dirColorOf(d) }}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-display text-xl font-bold">{shown.pair}</span>
+            <span className="font-mono text-[11px] uppercase tracking-wide text-[var(--dim)]">
+              OTC {shown.interval}{shown.payout != null ? ` · payout ${shown.payout}%` : ""}
+            </span>
+          </div>
+          <div className="mt-3 text-center">
+            <div className="font-display text-6xl font-bold leading-none" style={{ color: dirColorOf(d) }}>
+              {dirWordFor("binary", d)}
+            </div>
+            <div className="mt-2 inline-block rounded-full px-3 py-1 text-sm font-bold uppercase tracking-wide text-white" style={{ background: dirColorOf(d) }}>
+              {upDownOf(d)} {d === "BUY" ? "↑" : "↓"} · Expiry {expiryLabel(shown.interval)}
+            </div>
+            <p className="mt-2.5 text-sm text-[var(--dim)]">
+              {withDir} {withDir === 1 ? "tareeqa" : "tareeqay"} is taraf
+              {against ? `, ${against} dusri taraf` : ", dusri taraf koi nahi"}
+              {shown.price != null && (
+                <span className="tnum font-mono"> · price {fmtPrice(shown.price, shown.priceDecimals)}</span>
+              )}
+            </p>
+            {Number.isFinite(entryMs) && (
+              <div className="mt-3 rounded-[var(--radius)] bg-[var(--surface-2)] px-3 py-3.5">
+                {entryMs > now ? (
+                  <>
+                    <div className="tnum font-mono text-4xl font-bold leading-none" style={{ color: dirColorOf(d) }} role="timer">
+                      {fmtCountdown(entryMs - now)}
+                    </div>
+                    <p className="tnum mt-1.5 font-mono text-xs text-[var(--dim)]">
+                      entry candle {fmtClock(new Date(entryMs).toISOString())} par
+                    </p>
+                  </>
+                ) : (
+                  <p className="font-display text-lg font-bold">Entry candle khul chuki hai — naya signal lo.</p>
+                )}
               </div>
-            ) : (
-              <button onClick={() => setConfirmClear(true)} className="mt-2 text-xs font-semibold text-[var(--dim)] underline underline-offset-2">
-                Log saaf karo
-              </button>
             )}
-          </>
-        )}
-      </div>
+            {shown.provisional && entryMs > now && (
+              <p className="mx-auto mt-2.5 max-w-md text-sm leading-relaxed" style={{ color: "var(--wait)" }}>
+                Ye chalti candle par parha gaya hai, to band honay tak badal sakta hai. Entry se pehle aakhri
+                lamhon mein ek dafa phir GENERATE kar ke tasdeeq kar lo.
+              </p>
+            )}
+            <p className="mx-auto mt-2.5 max-w-md text-xs leading-relaxed text-[var(--dim)]">
+              OTC ka apna test abhi nahi hua, is liye yahan koi Win% nahi hai. Size bohat chhota rakho.
+            </p>
+          </div>
+          <OtcCandles candles={shown.candles} provisional={shown.provisional} />
+          <Tafseel>
+            {shown.fired.map((f) => (
+              <p key={f.name}>
+                <span className="font-bold" style={{ color: dirColorOf(f.direction) }}>
+                  {f.direction === "BUY" ? "↑" : "↓"} {f.name}
+                </span>
+                {f.reason && <span className="block text-[var(--dim)]">{f.reason}</span>}
+              </p>
+            ))}
+            {shown.detail && <p className="text-xs" style={{ color: "var(--wait)" }}>⚠ {shown.detail}</p>}
+            {shown.note && <p className="text-xs leading-relaxed text-[var(--dim)]">{shown.note}</p>}
+            <p className="tnum font-mono text-xs text-[var(--dim)]">
+              {shown.candleCount} candles{shown.source ? ` · ${shown.source}` : ""}
+            </p>
+          </Tafseel>
+        </section>
+      )}
+
+      {shown && shown.state !== "SIGNAL" && (
+        <section aria-label="OTC jawab" className="mt-3 rounded-[var(--radius)] border border-[var(--border)] bg-[var(--surface)] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="font-display text-xl font-bold">{shown.pair}</span>
+            <span className="font-mono text-[11px] uppercase tracking-wide text-[var(--dim)]">OTC {shown.interval}</span>
+          </div>
+          <div className="mt-4 text-center">
+            <div className="font-display text-2xl font-bold leading-tight" style={{ color: shown.state === "NOT_CONNECTED" ? "var(--gold-bright)" : "var(--dim)" }}>
+              {shown.state === "NOT_CONNECTED" ? "OTC FEED CONNECT NAHI HAI"
+                : shown.state === "CLOSED" ? "YE PAIR BAND HAI"
+                : shown.state === "NO_SETUP" ? "ABHI SETUP NAHI BANA"
+                : "CANDLES NAHI AAYEN"}
+            </div>
+            {shown.message && (
+              <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-[var(--dim)]">{shown.message}</p>
+            )}
+            {shown.state === "NO_SETUP" && Number.isFinite(entryMs) && entryMs > now && (
+              <p className="tnum mt-2 font-mono text-sm text-[var(--dim)]">
+                agli candle {fmtClock(new Date(entryMs).toISOString())} par
+              </p>
+            )}
+          </div>
+          {shown.candles.length > 0 && <OtcCandles candles={shown.candles} provisional={shown.provisional} />}
+          {(shown.detail || shown.note || shown.fired.length > 0) && (
+            <Tafseel>
+              {shown.fired.map((f) => (
+                <p key={f.name}>
+                  <span className="font-bold" style={{ color: dirColorOf(f.direction) }}>
+                    {f.direction === "BUY" ? "↑" : "↓"} {f.name}
+                  </span>
+                  {f.reason && <span className="block text-[var(--dim)]">{f.reason}</span>}
+                </p>
+              ))}
+              {shown.detail && <p className="text-xs leading-relaxed text-[var(--dim)]">{shown.detail}</p>}
+              {shown.note && <p className="text-xs leading-relaxed text-[var(--dim)]">{shown.note}</p>}
+            </Tafseel>
+          )}
+        </section>
+      )}
     </section>
   );
 }
-
-// Scan result — confirmed signals ranked upar, TAYYAR RAHO beech mein,
-// NO TRADE sab se neeche grey mein. NO TRADE chhupaya nahi jata, lekin usey
-// rank number bhi nahi milta kyunke wo signal hai hi nahi.
 
 function ScanList({
   mode,
@@ -3767,63 +3917,98 @@ function ScanList({
   now: number;
   onOpen: (row: ScanRow) => void;
 }) {
-  const tier = (r: ScanRow) => (r.strength === "mazboot" ? 2 : r.strength === "medium" ? 1 : 0);
-  const byStrength = (a: ScanRow, b: ScanRow) => {
-    if (a.stale !== b.stale) return a.stale ? 1 : -1;
-    if (tier(b) !== tier(a)) return tier(b) - tier(a);
-    if (b.strategyCount !== a.strategyCount) return b.strategyCount - a.strategyCount;
-    const aw = a.backtest.winPct ?? -1;
-    const bw = b.backtest.winPct ?? -1;
-    if (bw !== aw) return bw - aw;
-    if (b.htfAgree !== a.htfAgree) return b.htfAgree - a.htfAgree;
-    return b.backtest.total - a.backtest.total;
-  };
-  const confirmed = rows.filter((r) => r.status === "confirmed" && r.direction).sort(byStrength);
-  const preAlerts = rows.filter((r) => r.status === "pre_alert").sort(byStrength);
-  const blocked = rows.filter((r) => r.status === "news_blackout");
-  const noTrade = rows.filter((r) => r.status === "no_trade" || r.status === "cancelled" || (r.status === "confirmed" && !r.direction));
+  // Binary scan hamesha ranking deta hai. Pehle 5m weekday scans ke 18% aur
+  // weekend ke 72% bilkul khaali aatay thay, aur member samajhta tha ke bot
+  // toota hua hai. Lekin ranking khud jhoot bhi ban sakti hai: aadhe
+  // weekday scans mein sab se behtar mauqa bhi KAMZOR hota hai, to upar
+  // wali line wohi kehti hai aur KAMZOR rows sarmayi rehti hain.
+  // Tartib sirf server ka `rank` hai (darja, phir score, stretch, ML
+  // yaqeen) — purani mili-juli tartib kisi test se nahi guzri thi.
+  const ranked = rows
+    .filter((r) => r.tier && r.direction && !r.infoOnly)
+    .sort((a, b) => (b.rank ?? 0) - (a.rank ?? 0));
+  const info = rows.filter((r) => r.infoOnly && r.tier && r.direction);
+  const blocked = rows.filter((r) => !r.tier || !r.direction);
+  const maz = ranked.filter((r) => r.tier === "mazboot").length;
+  const theek = ranked.filter((r) => r.tier === "theek").length;
+  const best = ranked[0];
 
-  const winCell = (r: ScanRow) => (
-    <div className="shrink-0 text-right">
-      <div className="tnum whitespace-nowrap font-mono text-base font-bold" style={{ color: winPctColor(r.backtest.winPct) }}>
-        {r.backtest.winPct != null ? `${r.backtest.winPct}%` : "—"}
-      </div>
-      <div className="text-[10px] uppercase tracking-wide text-[var(--dim)]">backtest</div>
-    </div>
+  const plans = rows.filter((r) => r.status === "confirmed" && r.forexPlan);
+  const noPlan = rows.filter((r) => !(r.status === "confirmed" && r.forexPlan));
+
+  const blockedRow = (r: ScanRow) => (
+    <li key={r.symbol}>
+      <button
+        onClick={() => onOpen(r)}
+        aria-label={`${pairLabel(r.symbol)} — wajah dekho`}
+        className="w-full rounded-xl border px-3 py-2.5 text-left opacity-75"
+        style={{ borderColor: r.reasonCode === "news_blackout" ? "var(--sell)" : "var(--border)" }}
+      >
+        <span className="flex items-center justify-between gap-2">
+          <span className="font-display min-w-0 font-bold text-[var(--dim)]">
+            {r.reasonCode === "news_blackout" ? "📰 " : "— "}{pairLabel(r.symbol)}
+          </span>
+          <span className="shrink-0 rounded-md bg-[var(--surface-2)] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[var(--dim)]">
+            {r.reasonCode === "market_closed" || r.stale ? "Band"
+              : r.reasonCode === "news_blackout" ? "News"
+              : r.reasonCode === "session_excluded" ? "Rollover"
+              : r.reasonCode === "data_unreliable" ? "Feed"
+              : mode === "forex" ? "Plan nahi" : "Data nahi"}
+          </span>
+        </span>
+        <span className="mt-0.5 block text-xs leading-snug text-[var(--dim)]">
+          {(r.reason ?? "Data nahi aaya.").split(". ")[0]?.replace(/\.$/, "")}.
+        </span>
+      </button>
+    </li>
   );
 
   return (
     <section aria-label="Scan result" className="gold-card mt-3 rounded-[var(--radius)] bg-[var(--surface)] p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="font-display text-lg font-bold" style={{ color: "var(--gold-bright)" }}>
-          {mode === "forex" ? `Forex Scan · ${interval}` : `Binary Scan · expiry ${expiryLabel(interval)}`}
+          {mode === "forex" ? `Forex Scan · ${interval}` : `Binary Scan · ${interval}`}
         </h2>
         <span className="tnum font-mono text-xs text-[var(--dim)]">
-          {confirmed.length} signal · {preAlerts.length} tayyar · {noTrade.length + blocked.length} no trade / {total}
+          {mode === "forex"
+            ? `${plans.length} plan · ${noPlan.length} plan nahi / ${total}`
+            : `${maz} mazboot · ${theek} theek · ${ranked.length - maz - theek} kamzor / ${total}`}
         </span>
       </div>
 
-      {confirmed.length === 0 && preAlerts.length === 0 && (
-        <p className="mt-3 rounded-xl bg-[var(--surface-2)] px-3 py-3 text-center text-sm font-semibold">
-          Is waqt kisi pair par saaf signal nahi hai. Ye bhi ek jawab hai — thodi dair baad dobara scan karo.
+      {mode === "binary" && (
+        <p className="mt-2.5 rounded-xl bg-[var(--surface-2)] px-3 py-3 text-sm font-semibold leading-relaxed">
+          {ranked.length === 0
+            ? "Is waqt kisi pair ka data nahi aaya — market band hai ya feed ruk gayi hai."
+            : maz + theek === 0
+              ? `Is waqt koi theek setup nahi hai — sab se qareeb ${best ? pairLabel(best.symbol) : "—"} hai, lekin wo bhi KAMZOR hai. Pehle number par hona sifarish nahi hai; thori dair baad dekho.`
+              : `${maz ? `${maz} mazboot` : "Koi mazboot nahi"} · ${theek} theek · baqi kamzor. Sirf upar walay THEEK ya MAZBOOT par tayyari karo.`}
+          {interval === "15m" && (
+            <span className="mt-1 block text-xs font-medium text-[var(--dim)]">
+              15m par mazboot darja hai hi nahi — model is timeframe par setups ko tarteeb nahi de pata.
+            </span>
+          )}
         </p>
       )}
 
-      {confirmed.length > 0 && (
+      {mode === "binary" && ranked.length > 0 && (
         <ol className="mt-3 space-y-2">
-          {confirmed.map((r, i) => {
+          {ranked.map((r, i) => {
             const d = r.direction as Dir;
-            const isBest = i === 0;
+            const tier = r.tier as Tier;
+            const kamzor = tier === "kamzor";
+            const isBest = i === 0 && !kamzor;
             return (
               <li key={r.symbol}>
                 <button
                   onClick={() => onOpen(r)}
-                  aria-label={`${pairLabel(r.symbol)} ka signal kholo`}
-                  className="w-full rounded-xl border px-3 py-3 text-left"
+                  aria-label={`${pairLabel(r.symbol)} kholo — ${TIER_META[tier].word}`}
+                  className="w-full rounded-xl border px-3 py-2.5 text-left"
                   style={{
                     borderColor: isBest ? "var(--gold)" : "var(--border)",
                     borderWidth: isBest ? 2 : 1,
                     background: isBest ? "var(--surface-2)" : "transparent",
+                    opacity: kamzor ? 0.72 : 1,
                   }}
                 >
                   <div className="flex items-center gap-2.5">
@@ -3836,29 +4021,31 @@ function ScanList({
                     <div className="min-w-0 flex-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <span className="font-display text-base font-bold">{pairLabel(r.symbol)}</span>
-                        <span className="rounded-md px-2 py-0.5 font-mono text-[11px] font-bold text-white" style={{ background: dirColorOf(d) }}>
-                          {mode === "forex" ? d : `${dirWordFor("binary", d)} ${upDownOf(d)} ${d === "BUY" ? "↑" : "↓"}`}
-                        </span>
-                        {isBest && <span className="rounded-md bg-[var(--accent)] px-2 py-0.5 text-[10px] font-bold uppercase text-[var(--on-accent)]">★ Best</span>}
-                        {r.stale && <span className="rounded-md px-2 py-0.5 text-[10px] font-bold uppercase" style={{ background: "var(--wait)", color: "#141005" }}>Purana data</span>}
+                        {kamzor ? (
+                          <span className="rounded-md border border-[var(--border)] px-2 py-0.5 font-mono text-[11px] font-bold" style={{ color: "#8a94a6" }}>
+                            {dirWordFor("binary", d)} {d === "BUY" ? "↑" : "↓"}
+                          </span>
+                        ) : (
+                          <span className="rounded-md px-2 py-0.5 font-mono text-[11px] font-bold text-white" style={{ background: dirColorOf(d) }}>
+                            {dirWordFor("binary", d)} {upDownOf(d)} {d === "BUY" ? "↑" : "↓"}
+                          </span>
+                        )}
+                        <TierBadge tier={tier} />
                       </div>
-                      {mode === "forex" && r.forexPlan ? (
-                        <p className="tnum mt-1 font-mono text-xs leading-relaxed">
-                          {fmtPrice(r.forexPlan.entry, r.priceDecimals)} ·{" "}
-                          <span style={{ color: "var(--sell)" }}>SL {fmtPrice(r.forexPlan.stopLoss, r.priceDecimals)}</span>
-                          {r.forexPlan.tp1 != null && <span style={{ color: "var(--buy)" }}> · TP1 {fmtPrice(r.forexPlan.tp1, r.priceDecimals)}</span>}
-                          {r.forexPlan.tp2 != null && <span style={{ color: "var(--buy)" }}> · TP2 {fmtPrice(r.forexPlan.tp2, r.priceDecimals)}</span>}
-                          {r.forexPlan.rr1 != null && <span className="text-[var(--dim)]"> · 1:{r.forexPlan.rr1}</span>}
-                        </p>
-                      ) : (
-                        <p className="tnum mt-1 font-mono text-xs text-[var(--dim)]">
-                          {strengthWord(r.strength)} · setup + ML · stretch {r.strategyCount}/5
-                          {r.entryAt ? ` · entry ${fmtClock(r.entryAt)}` : ""}
-                          {r.entryAt && msOf(r.entryAt) > now ? ` (${fmtCountdown(msOf(r.entryAt) - now)})` : ""}
-                        </p>
-                      )}
+                      <p className="tnum mt-1 font-mono text-xs text-[var(--dim)]">
+                        {kamzor
+                          ? "is par trade mat lo"
+                          : r.confirmAt
+                            ? `tayyar raho · confirmation ${fmtClock(r.confirmAt)}${msOf(r.confirmAt) > now ? ` (${fmtCountdown(msOf(r.confirmAt) - now)})` : ""}`
+                            : "tayyar raho · candle band honay par"}
+                      </p>
                     </div>
-                    {winCell(r)}
+                    <div className="shrink-0 text-right">
+                      <div className="tnum whitespace-nowrap font-mono text-base font-bold" style={{ color: TIER_META[tier].color }}>
+                        {r.tierStats ? `${r.tierStats.winPct.toFixed(1)}%` : "—"}
+                      </div>
+                      <div className="text-[10px] uppercase tracking-wide text-[var(--dim)]">darja test</div>
+                    </div>
                   </div>
                 </button>
               </li>
@@ -3867,77 +4054,113 @@ function ScanList({
         </ol>
       )}
 
-      {preAlerts.length > 0 && (
+      {mode === "binary" && info.length > 0 && (
         <>
-          <h3 className="mt-4 flex items-center gap-2 text-sm font-bold" style={{ color: "var(--wait)" }}>
-            ⏳ Tayyar raho — confirmation ka wait
-          </h3>
-          <ul className="mt-2 space-y-2">
-            {preAlerts.map((r) => (
-              <li key={r.symbol}>
-                <button
-                  onClick={() => onOpen(r)}
-                  aria-label={`${pairLabel(r.symbol)} ka pre-alert kholo`}
-                  className="w-full rounded-xl border px-3 py-3 text-left"
-                  style={{ borderColor: "var(--wait)", background: "rgba(245,158,11,0.06)" }}
-                >
-                  <div className="flex items-center gap-2.5">
-                    <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full text-sm" style={{ background: "rgba(245,158,11,0.18)", color: "var(--wait)" }} aria-hidden="true">⏳</span>
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span className="font-display text-base font-bold">{pairLabel(r.symbol)}</span>
-                        {r.preAlert?.direction && (
-                          <span className="rounded-md border px-2 py-0.5 font-mono text-[11px] font-bold" style={{ borderColor: "var(--wait)", color: "var(--wait)" }}>
-                            mumkin {upDownOf(r.preAlert.direction)} ?
-                          </span>
-                        )}
-                      </div>
-                      <p className="tnum mt-1 font-mono text-xs text-[var(--dim)]">
-                        {r.confirmAt ? `confirm ${fmtClock(r.confirmAt)}` : "candle band honay par"}
-                        {r.confirmAt && msOf(r.confirmAt) > now ? ` · ${fmtCountdown(msOf(r.confirmAt) - now)} baki` : ""} · abhi trade mat lagao
-                      </p>
-                    </div>
-                    {winCell(r)}
-                  </div>
-                </button>
+          <h3 className="mt-4 text-sm font-bold text-[var(--dim)]">Maloomat ke liye — ranking se bahar</h3>
+          <ul className="mt-2 space-y-1.5">
+            {info.map((r) => (
+              <li key={r.symbol} className="rounded-xl border border-[var(--border)] px-3 py-2.5 opacity-75">
+                <span className="flex flex-wrap items-center gap-2">
+                  <span className="font-display font-bold text-[var(--dim)]">{pairLabel(r.symbol)}</span>
+                  {r.direction && (
+                    <span className="font-mono text-[11px] font-bold" style={{ color: "#8a94a6" }}>
+                      {r.direction === "BUY" ? "UPAR ↑" : "NEECHE ↓"}
+                    </span>
+                  )}
+                  {r.tier && <TierBadge tier={r.tier} />}
+                </span>
+                <span className="mt-0.5 block text-xs text-[var(--dim)]">
+                  DXY Quotex par trade nahi hota aur test mein us ke setups bhi kamzor thay, is liye ye sirf dollar ki simt dekhne ke liye hai.
+                </span>
               </li>
             ))}
           </ul>
         </>
       )}
 
-      {(blocked.length > 0 || noTrade.length > 0) && (
+      {mode === "forex" && (
         <>
-          <h3 className="mt-4 text-sm font-bold text-[var(--dim)]">No trade — in par saaf setup nahi</h3>
-          <ul className="mt-2 space-y-1.5">
-            {blocked.map((r) => (
-              <li key={r.symbol} className="rounded-xl border px-3 py-2.5 opacity-80" style={{ borderColor: "var(--sell)" }}>
-                <span className="font-display font-bold">📰 {pairLabel(r.symbol)}</span>
-                <span className="mt-0.5 block text-xs leading-snug text-[var(--dim)]">
-                  News blackout{r.news?.event ? ` · ${r.news.event}` : ""}
-                  {r.news?.safeAt ? ` · safe ${fmtPKT(r.news.safeAt)} PKT` : ""}
-                </span>
-              </li>
-            ))}
-            {noTrade.map((r) => (
-              <li key={r.symbol}>
-                <button
-                  onClick={() => onOpen(r)}
-                  aria-label={`${pairLabel(r.symbol)} — no trade, wajah dekho`}
-                  className="w-full rounded-xl border border-[var(--border)] px-3 py-2.5 text-left opacity-70"
-                >
-                  <span className="flex items-center justify-between gap-2">
-                    <span className="font-display font-bold text-[var(--dim)]">— {pairLabel(r.symbol)}</span>
-                    <span className="shrink-0 rounded-md bg-[var(--surface-2)] px-2 py-0.5 font-mono text-[10px] font-bold uppercase text-[var(--dim)]">No trade</span>
-                  </span>
-                  {/* Scan par wajah ka pehla jumla hi kaafi hai; poori wajah pair kholne par milti hai */}
-                  <span className="mt-0.5 block text-xs leading-snug text-[var(--dim)]">{(r.reason ?? "Market saaf nahi hai.").split(". ")[0]?.replace(/\.$/, "")}.</span>
-                </button>
-              </li>
-            ))}
-          </ul>
+          {plans.length === 0 && (
+            <p className="mt-3 rounded-xl bg-[var(--surface-2)] px-3 py-3 text-center text-sm font-semibold leading-relaxed">
+              Is waqt {interval} par kisi pair par saaf setup nahi hai. Forex mein zabardasti ka plan sab se
+              mehnga parta hai — agli candle dekho.
+            </p>
+          )}
+          {plans.length > 0 && (
+            <ol className="mt-3 space-y-2">
+              {plans.map((r, i) => {
+                const d = (r.direction ?? r.forexPlan?.direction) as Dir;
+                return (
+                  <li key={r.symbol}>
+                    <button
+                      onClick={() => onOpen(r)}
+                      aria-label={`${pairLabel(r.symbol)} ka plan kholo`}
+                      className="w-full rounded-xl border border-[var(--border)] px-3 py-3 text-left"
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <span className="inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-[var(--surface-2)] font-mono text-sm font-bold text-[var(--dim)]">{i + 1}</span>
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-display text-base font-bold">{pairLabel(r.symbol)}</span>
+                            <span className="rounded-md px-2 py-0.5 font-mono text-[11px] font-bold text-white" style={{ background: dirColorOf(d) }}>{d}</span>
+                            <span className="font-mono text-[11px] text-[var(--dim)]">stretch {r.strategyCount}/5</span>
+                          </div>
+                          {r.forexPlan && (
+                            <p className="tnum mt-1 font-mono text-xs leading-relaxed">
+                              {fmtPrice(r.forexPlan.entry, r.priceDecimals)} ·{" "}
+                              <span style={{ color: "var(--sell)" }}>SL {fmtPrice(r.forexPlan.stopLoss, r.priceDecimals)}</span>
+                              {r.forexPlan.tp1 != null && <span style={{ color: "var(--buy)" }}> · TP1 {fmtPrice(r.forexPlan.tp1, r.priceDecimals)}</span>}
+                              {r.forexPlan.tp2 != null && <span style={{ color: "var(--buy)" }}> · TP2 {fmtPrice(r.forexPlan.tp2, r.priceDecimals)}</span>}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    </button>
+                  </li>
+                );
+              })}
+            </ol>
+          )}
+          <p className="mt-3 text-xs leading-relaxed" style={{ color: "var(--wait)" }}>
+            Backtest mein ye plan har timeframe par spread ke baad munafa nahi deta tha — plan khol kar number parho.
+          </p>
         </>
       )}
+
+      {(() => {
+        const rest = mode === "binary" ? blocked : noPlan;
+        const band = rest.filter((r) => r.reasonCode === "market_closed" || r.stale);
+        const doosray = rest.filter((r) => !band.includes(r));
+        return (
+          <>
+            {doosray.length > 0 && (
+              <>
+                <h3 className="mt-4 text-sm font-bold text-[var(--dim)]">
+                  {mode === "binary" ? "Rukawat — wajah ke saath" : "Plan nahi bana"}
+                </h3>
+                <ul className="mt-2 space-y-1.5">{doosray.map(blockedRow)}</ul>
+              </>
+            )}
+            {band.length > 0 && (
+              <div className="mt-4 rounded-xl border border-[var(--border)] px-3 py-3">
+                <p className="text-sm font-bold text-[var(--dim)]">
+                  Market band hai <span className="tnum font-mono text-xs">({band.length} pairs)</span>
+                </p>
+                <p className="mt-1 text-xs leading-relaxed text-[var(--dim)]">
+                  Weekend ya session band hai, to in ki aakhri candle purani hai. Crypto 24/7 khula rehta hai.
+                </p>
+                <p className="mt-2 flex flex-wrap gap-1.5">
+                  {band.map((r) => (
+                    <span key={r.symbol} className="rounded-md bg-[var(--surface-2)] px-2 py-1 font-mono text-[11px] text-[var(--dim)]">
+                      {pairLabel(r.symbol)}
+                    </span>
+                  ))}
+                </p>
+              </div>
+            )}
+          </>
+        );
+      })()}
 
       {errors.length > 0 && (
         <p className="mt-3 text-xs leading-relaxed" style={{ color: "var(--sell)" }}>
@@ -4015,8 +4238,8 @@ function SignalDetails({ data, mode }: { data: SignalData; mode: SignalMode }) {
               ))}
             </ul>
             <p className="mt-2 text-xs leading-relaxed text-[var(--dim)]">
-              Signal hamesha band (closed) candle par banta hai, is liye badalta nahi. Saaf setup na ho to bot NO TRADE
-              kehta hai — zabardasti direction nahi banata.
+              Confirmation hamesha band (closed) candle par hoti hai. Setup na ho to bhi bot direction deta hai,
+              lekin usay KAMZOR kehta hai aur us ka naapa hua Win% saath likhta hai — KAMZOR trade nahi hai.
             </p>
           </div>
         )}
@@ -4077,7 +4300,6 @@ type DemoState = {
   data?: SignalData;
   scan?: { mode: SignalMode; interval: string; rows: ScanRow[] };
   news?: NewsData;
-  otc?: { pair: string; candles: OtcCandle[]; log: OtcLogEntry[] };
 };
 
 // ---------------------------------------------------------------------------
@@ -4554,13 +4776,9 @@ export function App() {
       if (nd.status === "pre_alert") {
         // Feed late hai. Loop nahi chalega — user khud ek dafa aur dabayega.
         setConfirm({ key: activeKey, phase: "stale_feed", data: null, cancelled: false, note: null, error: null });
-      } else if (nd.status === "confirmed" && pre?.direction && nd.signal.direction && nd.signal.direction !== pre.direction) {
-        // Tayyari ulti taraf ki thi; bhagte hue ulti trade lagwana khatarnak hai.
-        setConfirm({
-          key: activeKey, phase: "done", data: nd, cancelled: true, error: null,
-          note: "Candle ulti taraf band hui hai. Tumhari tayyari dusri taraf ki thi, is liye ye trade skip hai — naya signal chahiye to GENERATE SIGNAL dabao.",
-        });
-      } else if (nd.status === "no_trade" || nd.status === "cancelled") {
+      } else if (nd.status === "no_trade" || nd.status === "cancelled" || nd.status === "news_blackout") {
+        // Sirf rukawat cancel hai. Darja girna ya candle ulti band hona
+        // cancel nahi hai — wo jawab hai, aur card usay saaf kehta hai.
         setConfirm({ key: activeKey, phase: "done", data: nd, cancelled: true, note: nd.reason, error: null });
       } else {
         setConfirm({ key: activeKey, phase: "done", data: nd, cancelled: false, note: null, error: null });
@@ -4576,8 +4794,12 @@ export function App() {
   // par naya object banta hai aur countdown har second render karta hai, to
   // [baseData] wali dependency cleanup se timeout har second kaat deti thi
   // aur confirm kabhi chalta hi nahi tha (19 Dec live SOL test mein pakra).
+  // KAMZOR par confirm schedule nahi hota. Countdown aur khud aane wali
+  // confirmation dono dawat hain, aur KAMZOR trade nahi hai.
   const preAlertConfirmAt =
-    baseData?.status === "pre_alert" ? (baseData.preAlert?.confirmAt ?? baseData.confirmAt ?? null) : null;
+    baseData?.status === "pre_alert" && baseData.tier !== "kamzor"
+      ? (baseData.preAlert?.confirmAt ?? baseData.confirmAt ?? null)
+      : null;
   useEffect(() => {
     if (!preAlertConfirmAt || !activeKey) return;
     if (confirmStartedRef.current === activeKey) return;
@@ -4664,22 +4886,26 @@ export function App() {
   const generate = () => {
     signalScrollPendingRef.current = true;
     setConfirm(null);
+    // Purana scan naye signal ke neeche parha rahay to do waqton ki baatein
+    // ek screen par mil jaati hain.
+    setScan(null);
     confirmStartedRef.current = "";
     setActive({ symbol, interval, mode: signalMode, nonce: Date.now() });
   };
 
-  const runScan = async () => {
-    if (scan?.running) return;
-    const scanInterval = interval;
-    const scanMode = signalMode;
-    setActive(null);
-    setConfirm(null);
+  // Scan ka cache, timeframe ke hisaab se 2 minute. KAMZOR ke neeche wali
+  // "behtar mauqa" line aur SB PAIRS SCAN ek hi scan use karte hain, warna
+  // har GENERATE par 21 pairs dobara fetch hotay.
+  const scanCacheRef = useRef(new Map<string, { at: number; rows: ScanRow[] }>());
+  const fetchScanRows = async (
+    scanMode: SignalMode,
+    scanInterval: string,
+    onProgress?: (done: number, rows: ScanRow[], errors: { symbol: string; error: string }[]) => void,
+  ) => {
     const rows: ScanRow[] = [];
     const errors: { symbol: string; error: string }[] = [];
     let done = 0;
     let idx = 0;
-    const total = ALL_PAIRS.length;
-    setScan({ running: true, done: 0, total, mode: scanMode, interval: scanInterval, rows: [], errors: [] });
     const worker = async () => {
       while (idx < ALL_PAIRS.length) {
         const pair = ALL_PAIRS[idx++];
@@ -4694,11 +4920,26 @@ export function App() {
           errors.push({ symbol: pair, error: "Data load nahi hua" });
         }
         done++;
-        setScan({ running: done < total, done, total, mode: scanMode, interval: scanInterval, rows: [...rows], errors: [...errors] });
+        onProgress?.(done, [...rows], [...errors]);
       }
     };
     await Promise.all([worker(), worker(), worker(), worker()]);
-    setScan({ running: false, done, total, mode: scanMode, interval: scanInterval, rows: [...rows], errors: [...errors] });
+    if (scanMode === "binary") scanCacheRef.current.set(scanInterval, { at: Date.now(), rows });
+    return { rows, errors, done };
+  };
+
+  const runScan = async () => {
+    if (scan?.running) return;
+    const scanInterval = interval;
+    const scanMode = signalMode;
+    setActive(null);
+    setConfirm(null);
+    const total = ALL_PAIRS.length;
+    setScan({ running: true, done: 0, total, mode: scanMode, interval: scanInterval, rows: [], errors: [] });
+    const { rows, errors, done } = await fetchScanRows(scanMode, scanInterval, (d, r, e) =>
+      setScan({ running: d < total, done: d, total, mode: scanMode, interval: scanInterval, rows: r, errors: e }),
+    );
+    setScan({ running: false, done, total, mode: scanMode, interval: scanInterval, rows, errors });
   };
 
   const openScanPair = (row: ScanRow) => {
@@ -4714,6 +4955,49 @@ export function App() {
     signalScrollPendingRef.current = true;
     if (!demo) setActive({ symbol: pair, interval: iv, mode: m, nonce: Date.now() });
   };
+
+  // ---- "Behtar mauqa kahan hai" ------------------------------------------
+  // KAMZOR ya rukawat ke baad pas-e-parda wohi scan chalta hai jo button
+  // chalata hai, 2 minute cache ke saath. getSignal ko 21 pairs fetch nahi
+  // karne chahiyein, aur member ko khaali screen bhi nahi milni chahiye.
+  const [betterRows, setBetterRows] = useState<{ key: string; loading: boolean; rows: ScanRow[] | null } | null>(null);
+  const needBetter =
+    !demo && dataMode === "binary" && data != null &&
+    (data.tier === "kamzor" || data.status === "no_trade" || data.status === "news_blackout");
+  const betterKey = needBetter && data ? `${activeKey}|${data.interval}|${data.symbol}` : "";
+  const betterInterval = needBetter && data ? data.interval : "";
+  useEffect(() => {
+    if (!betterKey || !betterInterval) return;
+    const cached = scanCacheRef.current.get(betterInterval);
+    if (cached && Date.now() - cached.at < 120_000) {
+      setBetterRows({ key: betterKey, loading: false, rows: cached.rows });
+      return;
+    }
+    let live = true;
+    setBetterRows({ key: betterKey, loading: true, rows: null });
+    void fetchScanRows("binary", betterInterval)
+      .then(({ rows }) => { if (live) setBetterRows({ key: betterKey, loading: false, rows }); })
+      .catch(() => { if (live) setBetterRows({ key: betterKey, loading: false, rows: [] }); });
+    return () => { live = false; };
+    // fetchScanRows har render par naya banta hai; key hi asal dependency hai.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [betterKey, betterInterval]);
+  const better: BetterPair =
+    betterRows && betterRows.key === betterKey
+      ? {
+          loading: betterRows.loading,
+          checked: !betterRows.loading,
+          best:
+            (betterRows.rows ?? [])
+              .filter((r) => r.tier && r.direction && !r.infoOnly && r.symbol !== data?.symbol)
+              .sort((a, b) => (b.rank ?? 0) - (a.rank ?? 0))[0] ?? null,
+        }
+      : null;
+  // Pre-alert ka darja, taake confirm card keh sakay ke kya badla.
+  const wasPre =
+    confirmForThis?.phase === "done" && baseData
+      ? { tier: baseData.tier, direction: baseData.preAlert?.direction ?? null }
+      : null;
 
   if (!role) {
     return (
@@ -4909,10 +5193,10 @@ export function App() {
   }
 
   const PANELS: { id: PanelMode; name: string; sub: string }[] = [
-    { id: "binary", name: "BINARY", sub: "1m · 5m" },
-    { id: "forex", name: "FOREX", sub: "15m · 1H" },
+    { id: "binary", name: "BINARY", sub: "1m–30m" },
+    { id: "forex", name: "FOREX", sub: "1m–4H" },
     { id: "news", name: "NEWS", sub: "calendar" },
-    { id: "otc", name: "OTC", sub: "1m chart" },
+    { id: "otc", name: "OTC", sub: "1m–30m" },
   ];
   const chartData = data && data.candles.length > 0 ? data : null;
   const chartDir = chartData?.status === "confirmed" ? chartData.signal.direction : null;
@@ -4972,7 +5256,7 @@ export function App() {
         {mode === "news" ? (
           <NewsPanel accessKey={accessKey} deviceId={deviceId} demoData={demo?.news ?? null} />
         ) : mode === "otc" ? (
-          <OtcPanel demo={demo?.otc ?? null} />
+          <OtcPanel accessKey={accessKey} deviceId={deviceId} />
         ) : (
           <>
             <section aria-label="Pair aur timeframe" className="gold-card mt-3 rounded-[var(--radius)] bg-[var(--surface)] p-4">
@@ -4995,27 +5279,18 @@ export function App() {
                 <span className="pointer-events-none absolute bottom-3.5 right-4 text-[var(--gold)]" aria-hidden="true">▾</span>
               </div>
 
-              <span className="gold-label mt-3 block text-sm">{isForex ? "Timeframe" : "Expiry"}</span>
-              <div className="mt-2 grid grid-cols-2 gap-2" role="group" aria-label={isForex ? "Forex timeframe" : "Binary expiry"}>
-                {(isForex
-                  ? ([["15m", "15 MINUTES"], ["1H", "1 HOUR"]] as const)
-                  : ([["1m", "1 MINUTE"], ["5m", "5 MINUTES"]] as const)
-                ).map(([iv, label]) => (
-                  <button
-                    key={iv}
-                    onClick={() => setIntervalSel(iv)}
-                    aria-pressed={interval === iv}
-                    className="font-display rounded-xl border-2 py-3 text-base font-bold"
-                    style={{
-                      borderColor: interval === iv ? "var(--gold)" : "var(--border)",
-                      background: interval === iv ? "var(--surface-2)" : "transparent",
-                      color: interval === iv ? "var(--gold-bright)" : "var(--dim)",
-                    }}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
+              <span className="gold-label mt-3 block text-sm">
+                {isForex ? "Timeframe" : "Expiry"}
+                <span className="ml-2 font-mono text-[11px] font-medium normal-case tracking-normal text-[var(--dim)]">
+                  {expiryLabel(interval).toLowerCase()} ki candle
+                </span>
+              </span>
+              <TimeframePicker
+                options={isForex ? ["1m", "5m", "10m", "15m", "30m", "1H", "4H"] : ["1m", "5m", "10m", "15m", "30m"]}
+                value={interval}
+                onChange={setIntervalSel}
+                label={isForex ? "Forex timeframe" : "Binary expiry"}
+              />
 
               <div className="mt-3 grid grid-cols-2 gap-2.5">
                 <button
@@ -5062,6 +5337,8 @@ export function App() {
               <div ref={signalRef} className="scroll-mt-3">
                 {confirmForThis?.cancelled ? (
                   <CancelledCard data={data} note={confirmForThis.note} mode={dataMode} />
+                ) : dataMode === "binary" && data.tier === "kamzor" && (data.status === "pre_alert" || data.status === "confirmed") ? (
+                  <KamzorCard data={data} better={better} onOpen={openScanPair} was={wasPre} />
                 ) : data.status === "pre_alert" ? (
                   <PreAlertCard
                     data={data}
@@ -5073,13 +5350,13 @@ export function App() {
                 ) : data.status === "cancelled" ? (
                   <CancelledCard data={data} note={null} mode={dataMode} />
                 ) : data.status === "news_blackout" ? (
-                  <NewsBlackoutCard data={data} mode={dataMode} now={nowTick} />
+                  <NewsBlackoutCard data={data} mode={dataMode} now={nowTick} better={better} onOpen={openScanPair} />
                 ) : data.status === "no_trade" ? (
-                  <NoTradeCard data={data} mode={dataMode} now={nowTick} />
+                  <NoTradeCard data={data} mode={dataMode} now={nowTick} better={better} onOpen={openScanPair} />
                 ) : dataMode === "forex" ? (
                   <ForexTicket data={data} now={nowTick} />
                 ) : (
-                  <BinaryConfirmed data={data} now={nowTick} wasPreAlert={confirmForThis?.phase === "done"} />
+                  <BinaryConfirmed data={data} now={nowTick} wasPreAlert={confirmForThis?.phase === "done"} was={wasPre} />
                 )}
 
                 {chartData && (
@@ -5088,7 +5365,7 @@ export function App() {
                       Chart{" "}
                       <span className="font-mono text-xs font-medium text-[var(--dim)]">
                         {pairLabel(chartData.symbol)} · {chartData.chartInterval}
-                        {planLevels.length > 0 ? " · entry, SL aur targets" : chartData.status === "confirmed" || chartData.status === "pre_alert" ? " · ★ trade wali candle" : ""}
+                        {planLevels.length > 0 ? " · entry, SL aur targets" : dataMode === "binary" && chartData.tier !== "kamzor" && (chartData.status === "confirmed" || chartData.status === "pre_alert") ? " · ★ trade wali candle" : ""}
                       </span>
                     </h2>
                     <Chart
@@ -5109,7 +5386,7 @@ export function App() {
                         !chartData.candles.some((c) => c.t === chartEntryMs) &&
                         chartEntryMs > (chartData.candles[chartData.candles.length - 1]?.t ?? 0)
                       }
-                      showTrade={dataMode === "binary" && (chartData.status === "confirmed" || chartData.status === "pre_alert")}
+                      showTrade={dataMode === "binary" && chartData.tier !== "kamzor" && (chartData.status === "confirmed" || chartData.status === "pre_alert")}
                       planLevels={planLevels}
                     />
                   </section>

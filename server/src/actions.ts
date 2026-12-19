@@ -8,9 +8,19 @@
 //     anywhere (the user explicitly rejected OTC).
 //
 // v2 (19 Dec 2026): direction comes from a rule gate filtered by ML in
-// decideBinary(), with NO TRADE as a real answer, a TAYYAR RAHO pre-alert
-// plus one candle-close confirmation, a news calendar with a high-impact
-// blackout, and 15m/1H forex plans. Evidence: backtest/RESULTS.md.
+// decideBinary(), a TAYYAR RAHO pre-alert plus one candle-close
+// confirmation, a news calendar with a high-impact blackout, and forex
+// plans. Evidence: backtest/RESULTS.md.
+//
+// Usi din ki doosri integration: binary ab paanch timeframes (1m-30m) par
+// hai, forex saaton par (1m-4H), OTC candles backend khud laata hai
+// (server/src/otc-feed.ts), aur NO TRADE wali khaali screen khatam hai.
+// Naap ne dikhaya tha ke aam weekday par bhi GENERATE 84-89% mauqon par
+// NO TRADE deta tha (no-trade-diagnosis/REPORT.md), to bot ab hamesha
+// direction deta hai aur darja saath likhta hai — MAZBOOT / THEEK /
+// KAMZOR, har darjay ka naapa hua Win% samet. NO TRADE sirf do jagah bacha
+// hai: market band, ya data nahi aaya. News, rollover aur kharab feed
+// rukawat hain, un ka apna naam hai.
 // The v1 analysis below (closed candles only, so nothing repaints) is kept
 // as a display checklist, because the backtest showed its vote does not
 // predict the next candle:
@@ -25,7 +35,14 @@
 
 import { z } from "zod";
 import { getDb } from "./db";
-import { assessMl, type MlAssessment } from "./ml";
+import { assessMl, BINARY_INTERVALS, type BinaryInterval, type MlAssessment, type Tier } from "./ml";
+import {
+  fetchOtcCandles, otcFeedConfigured, OTC_PAIRS, OTC_TIMEFRAMES,
+  type OtcTimeframe,
+} from "./otc-feed";
+import { otcFadeReading } from "./otc-strategies";
+// Plain JS, verified against the Python that built the training data.
+import { aggregateCandles } from "../../ml/features.js";
 
 // Netlify port: the Hatch SDK's defineAction is replaced by this tiny local
 // helper with the same shape, so the action definitions below stay unchanged.
@@ -50,6 +67,18 @@ import * as schema from "./schema";
 // ---------------------------------------------------------------------------
 
 type Candle = { t: number; o: number; h: number; l: number; c: number; v: number };
+
+/**
+ * Every timeframe a panel can offer. Binary uses 1m-30m, forex uses all
+ * seven, and the candle fetcher below knows how to build each one from what
+ * Yahoo and Coinbase actually sell. Nothing downstream should hardcode a
+ * timeframe again - that's how forex ended up stuck with two buttons.
+ */
+const TIMEFRAMES = ["1m", "5m", "10m", "15m", "30m", "1h", "4h"] as const;
+type Timeframe = (typeof TIMEFRAMES)[number];
+const TIMEFRAME_SEC: Record<Timeframe, number> = {
+  "1m": 60, "5m": 300, "10m": 600, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400,
+};
 
 const CRYPTO_SYMBOLS = ["BTC-USD", "ETH-USD", "SOL-USD"] as const;
 type CryptoId = (typeof CRYPTO_SYMBOLS)[number];
@@ -1009,12 +1038,16 @@ const SIGNAL_RULES = {
 // now returns NO TRADE rather than a warning.
 const BAD_1M_PAIRS = ["EUR/USD", "AUD/USD", "NZD/USD"];
 
-// These numbers describe the configuration that is actually running:
-// gate + ML filter (server/src/ml.ts), not the rule alone. Rule-only figures
-// live in backtest/RESULTS.md and ml/REPORT.md. If ML_THRESHOLDS changes,
-// this table must change in the same commit or the UI starts lying.
-// The news blackout sits on top of both tests and wasn't inside either of
-// them, which the scope strings say out loud.
+// Ye gate + model wali configuration ke numbers hain, rule akela nahi.
+// Rule-only figures backtest/RESULTS.md aur ml/REPORT.md mein hain.
+//
+// Ek farq saaf rakho: screen par jo number member pehle parhta hai wo us
+// ke DARJAY ka hai (TIERS, server/src/ml.ts), ye wala nahi. Ye table
+// "Aur tafseel" ke backtest hisse ke liye hai — poori configuration kaisi
+// chali, crypto aur forex alag alag. Darjon ke naap mein news blackout
+// bahar tha, is table ke tests mein wo shamil tha aur scope line ye kehti
+// hai, is liye dono ke numbers bilkul ek jaisay nahi milenge. Hadd badlay
+// to dono saath badalnay honge, warna screen jhoot bolna shuru kar degi.
 const RESEARCH_BACKTEST = {
   "1m": {
     scope: "Walk-forward test 16–18 Dec 2026 (sirf 3 din, 17 pairs) · 1m · exhaustion setup + ML model ki razamandi · Yahoo/Coinbase · entry agli candle ke open par · ties win% se bahar · EUR/USD, GBP/USD aur 21:00 UTC ke baad forex bahar · news blackout is test mein nahi tha, wo alag se lagta hai · 3 din chhota sample hai, is % ko waada na samjho",
@@ -1031,6 +1064,35 @@ const RESEARCH_BACKTEST = {
     overall: { total: 2551, wins: 1371, losses: 1140, ties: 40, winPct: 54.6 },
     outOfSampleWinPct: 54.6,
     v1WinPct: 49.3,
+  },
+  // 10m/15m/30m: ml/TIMEFRAMES-REPORT.md, gate + direction model ki
+  // razamandi (>0.50). Bara timeframe zyada acha nahi nikla — signals kam
+  // ho jatay hain aur haftay se haftay ka farq barh jata hai. v1WinPct
+  // yahan v1 engine nahi hai (wo in timeframes par naapa hi nahi gaya);
+  // 50 ka matlab sirf sikka hai, aur scope line ye kehti hai.
+  "10m": {
+    scope: "Walk-forward test 7 Nov–19 Dec 2026 (42 din, 6 haftay, 20 pairs, model ne ye candles pehle nahi dekhi theen) · 10m · setup (exhaustion ya Bollinger+RSI mean-reversion) + ML model ki razamandi · Yahoo/Coinbase · entry agli candle ke open par · ties win% se bahar · EUR/USD aur 21:00 UTC ke baad forex bahar, trade honay wali candle samet · news blackout is test mein nahi tha, wo alag se lagta hai · haftay 48.5% se 61.3% tak gaye, is % ko waada na samjho · purana v1 engine is timeframe par naapa nahi gaya, 50% sirf sikka hai",
+    forex: { total: 3696, wins: 1920, losses: 1698, ties: 78, winPct: 53.07 },
+    crypto: { total: 1126, wins: 661, losses: 458, ties: 7, winPct: 59.07 },
+    overall: { total: 4822, wins: 2581, losses: 2156, ties: 85, winPct: 54.49 },
+    outOfSampleWinPct: 54.49,
+    v1WinPct: 50,
+  },
+  "15m": {
+    scope: "Walk-forward test 7 Nov–19 Dec 2026 (42 din, 6 haftay, 20 pairs) · 15m · setup + ML model ki razamandi · Yahoo/Coinbase · entry agli candle ke open par · ties win% se bahar · EUR/USD aur 21:00 UTC ke baad forex bahar, trade honay wali candle samet · news blackout is test mein nahi tha, wo alag se lagta hai · ye timeframe kamzor hai: model yahan setups ko tarteeb nahi de pata, is liye bot 15m par mazboot darja deta hi nahi · purana v1 engine is timeframe par naapa nahi gaya, 50% sirf sikka hai",
+    forex: { total: 2530, wins: 1322, losses: 1171, ties: 37, winPct: 53.03 },
+    crypto: { total: 847, wins: 472, losses: 369, ties: 6, winPct: 56.12 },
+    overall: { total: 3377, wins: 1794, losses: 1540, ties: 43, winPct: 53.81 },
+    outOfSampleWinPct: 53.81,
+    v1WinPct: 50,
+  },
+  "30m": {
+    scope: "Walk-forward test 7 Nov–19 Dec 2026 (42 din, 6 haftay, 20 pairs) · 30m · setup + ML model ki razamandi · Yahoo/Coinbase · entry agli candle ke open par · ties win% se bahar · EUR/USD aur 21:00 UTC ke baad forex bahar, trade honay wali candle samet · news blackout is test mein nahi tha, wo alag se lagta hai · sample chhota hai (1,758 non-tie, crypto sirf 370) aur haftay 46.6% se 58.9% tak gaye, to asal number aasani se 51% ya 56% ho sakta hai · purana v1 engine is timeframe par naapa nahi gaya, 50% sirf sikka hai",
+    forex: { total: 1401, wins: 731, losses: 657, ties: 13, winPct: 52.67 },
+    crypto: { total: 371, wins: 208, losses: 162, ties: 1, winPct: 56.22 },
+    overall: { total: 1772, wins: 939, losses: 819, ties: 14, winPct: 53.41 },
+    outOfSampleWinPct: 53.41,
+    v1WinPct: 50,
   },
 } as const;
 
@@ -1148,8 +1210,17 @@ type NoTradeCode =
   | "ml_filter" | "session_excluded";
 
 type BinaryDecision = {
+  // SIGNAL ka matlab ab sirf itna hai ke direction hai. Wo trade ke qabil
+  // hai ya nahi, ye `tier` kehta hai — KAMZOR bhi SIGNAL hai, aur UI usay
+  // signal ki tarah pesh nahi karti.
   kind: "SIGNAL" | "NO_TRADE";
   direction: "BUY" | "SELL" | null;
+  tier: Tier | null;
+  tierStats: { winPct: number; n: number; scope: string } | null;
+  setupKind: "candidate" | "near" | "ml_only" | null;
+  rank: number | null;
+  /** DXY: maloomat wali row, ranking se bahar (Quotex par trade nahi hota). */
+  infoOnly: boolean;
   strength: "kamzor" | "medium" | "mazboot" | null;
   score: number; // exhaustion score, display only — the gate may be mean-reversion
   // Always null on the wire. The model's raw ranking score is not a win
@@ -1169,23 +1240,31 @@ type BinaryDecision = {
 };
 
 /**
- * The one place direction is decided.
+ * Direction yahin tay hoti hai, aur data ho to direction hamesha milti hai.
  *
- * Order matters and matches what was tested: guardrails first (bad feed,
- * news blackout, the model's own pair/session exclusions), then the rule
- * gate, then the ML filter on gate candidates only. The model can't invent
- * a direction on a candle with no setup, and it can't override a blackout.
+ * Tartib wohi hai jo test hui thi: pehle rukawatein (kharab feed, news
+ * blackout, model ki apni pair/session bandishen), phir gate, phir darja.
+ * Jo cheez badli hai wo ye hai ke gate band honay ya score kam honay par
+ * jawab khaali nahi aata — wo candle KAMZOR ban kar apne naape hue Win%
+ * ke saath dikhti hai. Rukawat par direction phir bhi nahi banti: EUR/USD
+ * ki Yahoo feed 27% candles par tie deti hai aur model ne rollover forex
+ * kabhi dekha hi nahi, to wahan direction banana andaza hoga.
  *
- * `model` omitted means rule-only, which is how the backtest fixtures call
- * this. The live path always passes an assessment, and an unavailable model
- * fails closed rather than silently running a different configuration from
- * the one whose numbers the UI shows.
+ * Volatility yahan sirf warning hai, rukawat nahi, aur purana lafz bhi
+ * gaya. "Market soya hua hai" wala label eligible candles ke 13-23% par
+ * lag jata tha aur raat 11 se 1 PKT — jab Pakistani member sab se zyada
+ * baithta hai — forex ki 53-78% candles us mein chali jati theen, kyunke
+ * muqabla pichli 200 candles se tha jin mein New York ka shor shamil tha.
+ * Market aam thi, sirf muqabla ghantay bhar pehle ke shor se ho raha tha.
+ * Wo label pre-alert bhi kha jata tha: low-volatility par early return
+ * us qareebi setup ko dekhta hi nahi tha jis par warna TAYYAR RAHO banta.
+ * Asal gate ke andar ATR ki apni hadd pehle se hai (ml/inference.js) aur
+ * 5m par wo apna kaam kar rahi thi, is liye yahan doosri hadd nahi hai.
  *
- * The server's low-volatility cut only explains a candle that produced no
- * candidate. It doesn't veto a candidate, because the tested gate already
- * carries its own ATR-rank cut for exhaustion and deliberately has none
- * for mean-reversion; adding a second cut here would make the running
- * configuration differ from the measured one.
+ * `model` na diya jaye to rule akela chalta hai — backtest fixtures isi
+ * tarah bulatay hain, aur wahan darja nahi banta kyunke darjon ka naap ML
+ * wali configuration par hua tha. Live raasta hamesha assessment deta hai,
+ * aur model jawab na de to fail closed hota hai.
  */
 function decideBinary(args: {
   symbol: SymbolId;
@@ -1203,80 +1282,85 @@ function decideBinary(args: {
   const htf = args.htfs.map((h) => ({ label: h.label, dir: htfDirAt(h, closeTime) }));
   const warnings: string[] = [];
   if (args.newsWarning) warnings.push(args.newsWarning);
+  if (ex.atrPct < SIGNAL_RULES.minAtrPct)
+    warnings.push(
+      `Volatility pichli 200 candles ke muqablay mein kam hai (neeche ${Math.max(1, ex.atrPct)}% mein). Ye aksar waqt ka asar hota hai — New York ke shor ke baad aam market bhi soyi hui lagti hai — is liye bot is par trade nahi rokta, bas bata raha hai ke candle chhoti band ho sakti hai.`);
 
+  const assessed = model?.status === "assessed" ? model : null;
   const checks: ExhaustionCheck[] = [...ex.checks];
-  if (model?.status === "candidate") {
+  if (assessed?.kind === "candidate") {
     checks.push({
-      key: "setup", points: 0, side: model.direction,
-      label: model.gate === "mean_reversion"
+      key: "setup", points: 0, side: assessed.direction,
+      label: assessed.gate === "mean_reversion"
         ? "Setup: price Bollinger band se bahar hai aur RSI bhi extreme par hai — band ke andar wapas aane wala setup"
         : "Setup: candle thak chuki hai (exhaustion) — stretch ke khilaf wala setup",
     });
-    if (model.pass) checks.push({
-      key: "ml", points: 0, side: model.direction,
-      label: model.strong
-        ? "ML filter: model ne is setup ko upar wale hisse mein rakha hai"
-        : "ML filter: model ne ye setup pass kiya hai",
+    checks.push({
+      key: "ml", points: 0, side: assessed.direction,
+      label: assessed.tier === "mazboot"
+        ? "ML: model ne is setup ko upar wale hisse mein rakha hai"
+        : assessed.tier === "theek"
+          ? "ML: setup darjay ki hadd tak pohncha hai"
+          : "ML: setup bana, lekin model ke hisaab se ye kamzor hissa hai",
+    });
+  } else if (assessed?.kind === "near") {
+    checks.push({
+      key: "setup", points: 0, side: assessed.direction,
+      label: `Qareebi setup: stretch ${assessed.stretch} points hai, mukammal setup se ek qadam peeche`,
+    });
+  } else if (assessed) {
+    checks.push({
+      key: "setup", points: 0, side: null,
+      label: "Koi setup nahi — price kahin stretched nahi hai aur Bollinger band ke andar hai. Direction sirf model ki hai, aur test mein wo sikka ke qareeb thi",
     });
   }
 
   const base = {
-    score: ex.score, probability: null as number | null,
+    score: assessed?.stretch ?? ex.score, probability: null as number | null,
     decisionSource: (model ? "ml" : "rules") as "rules" | "ml", warnings, checks,
     htfAgree: 0, htfTotal: htf.length, htf, exhaustion: ex,
+    tier: null as Tier | null,
+    tierStats: null as BinaryDecision["tierStats"],
+    setupKind: null as BinaryDecision["setupKind"],
+    rank: null as number | null,
+    infoOnly: args.symbol === "DXY",
   };
-  const noTrade = (reasonCode: NoTradeCode, reason: string): BinaryDecision => ({
+  const blocked = (reasonCode: NoTradeCode, reason: string): BinaryDecision => ({
     ...base, kind: "NO_TRADE", direction: null, strength: null, reasonCode, reason,
   });
 
   if (args.interval === "1m" && BAD_1M_PAIRS.includes(args.symbol))
-    return noTrade("data_unreliable",
+    return blocked("data_unreliable",
       "Is pair ki 1m feed asli 1m nahi hai (Yahoo har 2 minute par ya wahi purani price deta hai) — is par 1m signal dena jhoot hoga. 5m use karo.");
-  if (args.newsBlock) return noTrade("news_blackout", args.newsBlock);
-  if (model?.status === "excluded") return noTrade(model.code, model.reason);
-  if (model?.status === "unavailable") return noTrade("data_unreliable", model.reason);
+  if (args.newsBlock) return blocked("news_blackout", args.newsBlock);
+  if (model?.status === "excluded") return blocked(model.code, model.reason);
+  if (model?.status === "unavailable") return blocked("data_unreliable", model.reason);
 
-  const ruleDir = ex.score >= SIGNAL_RULES.minScore && ex.direction
-    && (ex.direction === "BUY" ? ex.sell === 0 : ex.buy === 0) ? ex.direction : null;
-  const direction = model ? (model.status === "candidate" ? model.direction : null) : ruleDir;
-
-  if (!direction) {
-    if (ex.atrPct < SIGNAL_RULES.minAtrPct)
-      return noTrade("low_volatility",
-        `Market soya hua hai (volatility pichli 200 candles ke sab se neeche ${Math.max(1, ex.atrPct)}% mein hai) — aisi candle aksar wahi band hoti hai jahan khuli thi. Trade mat lo.`);
-    return noTrade("no_setup",
-      ex.score === 0
-        ? "Koi setup nahi — price kahin stretched nahi hai aur Bollinger band ke andar hai. Test mein aisi candle par signal sikka uchhalne ke barabar tha. Agli candle ka intezar karo, ya scan se koi aur pair dekho."
-        : `Setup mukammal nahi — stretch ${ex.score}/5 hai${ex.buy && ex.sell ? " aur dono taraf ke points hain" : ""}, aur mean-reversion wala setup bhi nahi bana. Abhi trade mat lo.`);
+  if (!assessed) {
+    // Rule akela, sirf backtest fixtures ke liye. Darja yahan nahi banta.
+    const ruleDir = ex.score >= SIGNAL_RULES.minScore && ex.direction
+      && (ex.direction === "BUY" ? ex.sell === 0 : ex.buy === 0) ? ex.direction : null;
+    if (!ruleDir) return blocked("no_setup", "Koi setup nahi.");
+    const want: -1 | 1 = ruleDir === "BUY" ? 1 : -1;
+    const against = htf.filter((h) => h.dir === -want).length;
+    return {
+      ...base, kind: "SIGNAL", direction: ruleDir, reasonCode: null, reason: null,
+      htfAgree: htf.filter((h) => h.dir === want).length,
+      strength: against === 0 ? "mazboot" : ex.score >= 4 || against < htf.length ? "medium" : "kamzor",
+    };
   }
 
-  if (model?.status === "candidate" && !model.pass)
-    return noTrade("ml_filter",
-      args.interval === "1m"
-        ? "Setup bana tha, lekin ML model is direction se agree nahi karta. Test mein jin setups se model ikhtilaf karta tha wo takreeban sikka thay, is liye bot ye trade chhor raha hai."
-        : "Setup bana tha, lekin ML filter ne isay kamzor hisse mein rakha hai. Test mein aise setups ka koi edge nahi tha — bot sirf upar wala hissa deta hai, is liye ye candle chhor do.");
-
-  const want: -1 | 1 = direction === "BUY" ? 1 : -1;
-  const against = htf.filter((h) => h.dir === -want).length;
-  const htfAgree = htf.filter((h) => h.dir === want).length;
-  // Off by default. Flipping this changes the running configuration, so
-  // RESEARCH_BACKTEST would have to be remeasured in the same change.
-  if (SIGNAL_RULES.htfHardFilter && against > 0)
-    return { ...noTrade("htf_against", "Bara timeframe is signal ke khilaf hai."), htfAgree };
-
-  // Strength is the model's tier, because that's the tier that was measured
-  // for this configuration: 5m >=0.58 ran 55.4% (n=1,189) against 54.6% for
-  // everything >=0.55; 1m strong agreement ran 55.7% (n=734) against 54.7%.
-  // Higher timeframes stay on the card as information, not as a label the
-  // combined test never validated.
-  const strength: BinaryDecision["strength"] = model?.status === "candidate"
-    ? model.strong ? "mazboot" : "medium"
-    : against === 0 ? "mazboot"
-    : ex.score >= 4 || against < htf.length ? "medium"
-    : "kamzor";
+  const want: -1 | 1 = assessed.direction === "BUY" ? 1 : -1;
   return {
-    ...base, kind: "SIGNAL", direction, strength,
-    reasonCode: null, reason: null, htfAgree,
+    ...base, kind: "SIGNAL", direction: assessed.direction,
+    tier: assessed.tier, tierStats: assessed.tierStats,
+    setupKind: assessed.kind, rank: assessed.rank,
+    // Purana field, darjay se hi banta hai taake koi purana client alag
+    // baat na kahay. HTF maloomat hai, label nahi — us milay julay label
+    // ko kisi test ne parkha hi nahi tha.
+    strength: assessed.tier === "theek" ? "medium" : assessed.tier,
+    reasonCode: null, reason: null,
+    htfAgree: htf.filter((h) => h.dir === want).length,
   };
 }
 
@@ -1423,12 +1507,31 @@ function nearestLevels(
 // Coinbase fetch
 // ---------------------------------------------------------------------------
 
-async function fetchCandles(symbol: CryptoId, granularity: number): Promise<Candle[]> {
+async function fetchCandles(symbol: CryptoId, granularity: number, wanted = 320): Promise<Candle[]> {
+  // Coinbase caps a request at 300 candles, and an aggregated timeframe
+  // needs far more source candles than that (320 4H candles is 1,280 hourly
+  // ones). Page backwards until we have enough; the first request carries no
+  // start/end so the forming candle is in it.
+  const byTime = new Map<number, Candle>();
+  let end = Date.now();
+  for (let page = 0; page < 8 && byTime.size < wanted; page++) {
+    const batch = await fetchCoinbasePage(symbol, granularity, page === 0 ? null : end);
+    if (!batch.length) break;
+    for (const cd of batch) byTime.set(cd.t, cd);
+    const oldest = Math.min(...batch.map((c) => c.t));
+    if (oldest >= end) break;
+    end = oldest;
+  }
+  return [...byTime.values()].sort((a, b) => a.t - b.t).slice(-wanted);
+}
+
+async function fetchCoinbasePage(symbol: CryptoId, granularity: number, endMs: number | null): Promise<Candle[]> {
   // Cache-buster, and it isn't optional: Coinbase's CDN served a HIT with
   // age=154s on 19 Dec 2026, so the "forming" 1m candle was three minutes
   // old and crypto 1m said the market was closed. With it, MISS and the
   // forming candle is there.
-  const url = `https://api.exchange.coinbase.com/products/${symbol}/candles?granularity=${granularity}&_=${Date.now()}`;
+  const window = endMs == null ? "" : `&start=${new Date(endMs - 300 * granularity * 1000).toISOString()}&end=${new Date(endMs).toISOString()}`;
+  const url = `https://api.exchange.coinbase.com/products/${symbol}/candles?granularity=${granularity}${window}&_=${Date.now()}`;
   const res = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(8000) });
   if (!res.ok) throw new Error(`Coinbase se data nahi mila (HTTP ${res.status}). Thori dair baad dobara try karo.`);
   const raw = (await res.json()) as unknown;
@@ -1448,8 +1551,9 @@ async function fetchCandles(symbol: CryptoId, granularity: number): Promise<Cand
 // Yahoo Finance fetch (live forex candles)
 // ---------------------------------------------------------------------------
 
-async function fetchYahooCandles(ticker: string, interval: string, intervalSec: number): Promise<Candle[]> {
-  const range = interval === "1m" ? "2d" : interval === "60m" ? "1mo" : "5d";
+async function fetchYahooCandles(ticker: string, interval: string, intervalSec: number,
+  opts: { range?: string; keep?: number } = {}): Promise<Candle[]> {
+  const range = opts.range ?? (interval === "1m" ? "2d" : interval === "60m" ? "1mo" : "5d");
   const url = `https://query1.finance.yahoo.com/v8/finance/chart/${encodeURIComponent(ticker)}?interval=${interval}&range=${range}`;
   const res = await fetch(url, {
     headers: { accept: "application/json", "user-agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36" },
@@ -1497,8 +1601,10 @@ async function fetchYahooCandles(ticker: string, interval: string, intervalSec: 
     cd.h = Math.max(prevClose, cd.c);
     cd.l = Math.min(prevClose, cd.c);
   }
-  // Keep the newest ~320, matching the Coinbase history depth and backtest copy.
-  return sorted.slice(-320);
+  // Keep the newest ~320 by default, matching the Coinbase history depth and
+  // backtest copy. Aggregated timeframes ask for more source candles, since
+  // 320 five-minute bars only make 160 ten-minute ones and the model wants 200.
+  return sorted.slice(-(opts.keep ?? 320));
 }
 
 // ---------------------------------------------------------------------------
@@ -1590,7 +1696,7 @@ function makePlan(args: {
 }
 
 type ForexResult = {
-  interval: "15m" | "1h";
+  interval: Timeframe;
   state: "SIGNAL" | "NO_TRADE";
   reasonCode: NoTradeCode | null;
   reason: string | null;
@@ -1600,11 +1706,30 @@ type ForexResult = {
   backtestNote: string;
 };
 
-const FOREX_BACKTEST_NOTE =
-  "Asal backtest (19 Dec 2026): 15m par 4,970 trades mein TP1 pehle 49.7% dafa laga, ausat +0.006R fi trade — spread se PEHLE. Yani ye plan takreeban breakeven hai, spread ke baad thora minus. 1H bhi aisa hi hai. Ye munafe ka waada nahi hai; size chhota rakho aur SL hamesha lagao.";
+// Measured 19 Dec 2026 on every timeframe (backtest/forex-timeframes.mjs,
+// ml/TIMEFRAMES-REPORT.md). The spread figure charges an assumed retail
+// spread - 1 pip on majors, more on crosses, 25 cents on gold - because the
+// raw result is mid-price fiction, and on the small timeframes the spread
+// isn't a cost on the trade, it IS the trade. Members see the note for the
+// timeframe they picked, not a flattering average.
+const FOREX_BACKTEST_NOTES: Record<Timeframe, string> = {
+  "1m": "Asal backtest (19 Dec 2026, sirf 10 din ka data milta hai): 5,304 trades mein TP1 pehle 50.6% dafa laga, +0.05R fi trade spread se PEHLE. 1m par SL ausatan sirf 2.0 pips ka hota hai, yani 1 pip ka spread aadha trade kha jata hai — spread ke baad forex -0.72R fi trade hai. Saaf baat: 1m forex plan spread ki wajah se paisa nahi banata, ye sirf chart parhne ke liye hai.",
+  "5m": "Asal backtest (19 Dec 2026, 82 din): 14,262 trades mein TP1 pehle 50.4% dafa laga, +0.04R fi trade spread se PEHLE. SL ausatan 3.1 pips, is liye spread ke baad forex -0.47R fi trade reh jata hai. Chhote timeframe par asal dushman direction nahi, spread hai.",
+  "10m": "Asal backtest (19 Dec 2026, 82 din): 7,367 trades mein TP1 pehle 50.4% dafa laga, +0.04R fi trade spread se PEHLE, spread ke baad forex -0.32R. Direction mein halka sa edge hai, lekin itna nahi ke spread ko hara sakay.",
+  "15m": "Asal backtest (19 Dec 2026, 82 din): 4,961 trades mein TP1 pehle 49.7% dafa laga, +0.01R fi trade spread se PEHLE, spread ke baad forex -0.26R. Takreeban breakeven direction, spread ke baad minus. Ye munafe ka waada nahi hai; size chhota rakho aur SL hamesha lagao.",
+  "30m": "Asal backtest (19 Dec 2026, 82 din): 2,458 trades mein TP1 pehle 48.6% dafa laga, -0.02R fi trade spread se pehle hi, spread ke baad forex -0.20R. Is timeframe par setup ne koi edge nahi dikhaya.",
+  "1h": "Asal backtest (19 Dec 2026, poore 2 saal): 12,425 trades mein TP1 pehle 48.0% dafa laga, -0.03R fi trade spread se pehle, spread ke baad forex -0.14R. Lambi muddat ka yehi sach hai — exhaustion setup 1H par edge nahi rakhta.",
+  "4h": "Asal backtest (19 Dec 2026, poore 2 saal): 2,846 trades mein TP1 pehle 48.8% dafa laga, -0.02R fi trade spread se pehle, spread ke baad forex -0.04R. Yahan spread chhota parta hai (SL ausatan 23 pips), lekin direction ka edge bhi nahi hai — sab se kam nuqsan wala timeframe, munafe wala nahi.",
+};
 
 /**
- * Forex plan on 15m or 1H. Direction is the same exhaustion setup as binary
+ * Forex plan on any timeframe from 1m to 4H. The maths never knew which
+ * timeframe it was looking at - ATR, RSI and a 5-candle swing scale on their
+ * own - so what kept this to two buttons was the type, the fetcher and the
+ * backtest note, all of which are general now. What doesn't scale is the
+ * spread, which is why each timeframe carries its own measured note and the
+ * small ones warn about it on the plan itself.
+ * Direction is the same exhaustion setup as binary
  * (15m next-candle 53.4%, 1H 53.3% in the backtest; the v1 trend engine was
  * 49.1%/49.2% there too). SL sits beyond the 5-candle swing with a 0.25 ATR
  * buffer, clamped to 0.7-2 ATR so a freak swing cannot make the risk silly.
@@ -1613,7 +1738,7 @@ const FOREX_BACKTEST_NOTE =
  */
 function forexPlanFromCandles(args: {
   symbol: SymbolId;
-  interval: "15m" | "1h";
+  interval: Timeframe;
   candles: Candle[];
   intervalSec: number;
   nowMs: number;
@@ -1629,9 +1754,14 @@ function forexPlanFromCandles(args: {
   const noTrade = (reasonCode: NoTradeCode, reason: string, candleTime: string | null = null): ForexResult => ({
     interval, state: "NO_TRADE", reasonCode, reason,
     warnings: args.newsWarning ? [args.newsWarning] : [],
-    candleTime, plan: null, backtestNote: FOREX_BACKTEST_NOTE,
+    candleTime, plan: null, backtestNote: FOREX_BACKTEST_NOTES[interval],
   });
   const last = candles[candles.length - 1];
+  // The timeframe stays on the list; this pair just can't answer on it,
+  // because Yahoo's 1m feed here is close-only or updates every two minutes
+  // and a swing-based SL off that would be fiction.
+  if (interval === "1m" && ["EUR/USD", "GBP/USD", "AUD/USD", "NZD/USD"].includes(symbol))
+    return noTrade("data_unreliable", "Is pair ki 1m feed asli 1m nahi hai (close-only ya har 2 minute wali), is liye is par SL/TP banana jhoot hoga. 5m ya us se upar chuno, ya doosra pair lo.");
   if (!last || closedCount < 60) return noTrade("structure_unclear", "Is timeframe par candles kam hain — plan nahi ban sakta.");
   if (nowMs - last.t > intervalSec * 1000 * 3)
     return noTrade("market_closed", "Market band hai (aakhri candle purani hai) — band market par plan banana andaza hai, signal nahi.");
@@ -1651,7 +1781,7 @@ function forexPlanFromCandles(args: {
     && (ex.direction === "BUY" ? ex.sell === 0 : ex.buy === 0) ? ex.direction : null;
   if (!direction)
     return noTrade("structure_unclear",
-      `Is ${interval} candle par koi saaf setup nahi (stretch ${ex.score}/5). Forex mein zabardasti ka plan sab se mehnga parta hai — agli candle dekho.`, candleTime);
+      `Is ${interval.replace("h", "H")} candle par koi saaf setup nahi (stretch ${ex.score}/5). Forex mein zabardasti ka plan sab se mehnga parta hai — agli candle dekho.`, candleTime);
 
   const atr = atrSeries(closed, 14)[i] ?? ex.atr;
   const forming = candles[closedCount];
@@ -1663,12 +1793,17 @@ function forexPlanFromCandles(args: {
   const levels = nearestLevels(closed, i, entry);
   const levelAhead = direction === "BUY" ? levels.resistance : levels.supports[0] ?? levels.support;
   const warnings = args.newsWarning ? [args.newsWarning] : [];
+  const slPipsNow = slDist / pipSize(symbol);
+  if (isForex(symbol) && symbol !== "DXY" && slPipsNow < 6 && symbol !== "XAU/USD" && symbol !== "XAG/USD")
+    warnings.push(`SL sirf ${slPipsNow.toFixed(1)} pips ka hai — aam broker ka spread is ka bara hissa kha jayega, aur backtest mein is timeframe par spread ke baad result minus tha. Bara timeframe zyada behtar hai; lena hai to size bohat chhota rakho.`);
+  if (symbol === "XAU/USD" && slDist < 4)
+    warnings.push(`Gold ka SL sirf $${slDist.toFixed(2)} ka hai — gold ka spread aam tor par 20-35 cents hota hai aur news par is se kahin zyada. Is size par spread hi trade ka faisla karega.`);
   if (levelAhead != null && Math.abs(levelAhead - entry) < slDist)
     warnings.push(`TP1 se pehle ${direction === "BUY" ? "resistance" : "support"} hai (${levelAhead.toFixed(priceDecimals(symbol))}) — wahan price ruk sakti hai, TP1 par aadha profit pakka kar lo.`);
 
   return {
     interval, state: "SIGNAL", reasonCode: null, reason: null, warnings, candleTime,
-    backtestNote: FOREX_BACKTEST_NOTE,
+    backtestNote: FOREX_BACKTEST_NOTES[interval],
     plan: makePlan({
       symbol, direction, entry, atr, slDist,
       entryNote: forming ? "Chalti candle ka open — abhi price is ke qareeb na ho to chase mat karo." : "Aakhri band candle ka close.",
@@ -1774,12 +1909,18 @@ function analyze(candles: Candle[], intervalSec: number, nowMs: number, htfs: Ht
 // Timing. The v1 bot handed out a signal whose entry candle had already
 // opened, sometimes minutes earlier. v2 never does that:
 //
-//   Generate (any time mid-candle)  -> TAYYAR RAHO pre-alert from the
-//     forming candle, or NO TRADE, plus confirmAt (this candle's close),
-//     entryAt (the next candle's open, the same instant) and prepSeconds.
+//   Generate (any time mid-candle)  -> chalti candle se direction aur
+//     darja. THEEK ya MAZBOOT ho to ye TAYYAR RAHO hai, confirmAt (is
+//     candle ka close), entryAt (agli candle ka open, wohi lamha) aur
+//     prepSeconds ke saath. KAMZOR par countdown nahi jata — countdown
+//     khud ek dawat hai — aur client us par confirm bhi schedule nahi
+//     karta.
 //   One scheduled confirm fetch at confirmAt, triggered by that Generate
-//     and nothing else — there is no auto-refresh loop. It returns the
-//     confirmed signal or a cancellation with the reason.
+//     and nothing else — there is no auto-refresh loop. Confirm kabhi
+//     khaali nahi aata: band candle par darja dobara nikalta hai, chahe
+//     direction wahi rahay ya badal jaye, aur screen kehti hai ke kya
+//     badla. Cancel sirf tab hai jab beech mein koi rukawat aa jaye
+//     (news, rollover, data).
 //
 // A candle-close confirmation inherently lands at the entry open, so the
 // preparation time comes from the pre-alert and the confirmation is an
@@ -1790,6 +1931,11 @@ function analyze(candles: Candle[], intervalSec: number, nowMs: number, htfs: Ht
 type BinaryState = {
   state: "PRE_ALERT" | "CONFIRMED" | "CANCELLED" | "NO_TRADE" | "CONFIRM_PENDING";
   direction: "BUY" | "SELL" | null;
+  tier: Tier | null;
+  tierStats: { winPct: number; n: number; scope: string } | null;
+  setupKind: "candidate" | "near" | "ml_only" | null;
+  rank: number | null;
+  infoOnly: boolean;
   strength: "kamzor" | "medium" | "mazboot" | null;
   score: number;
   probability: number | null;
@@ -1817,6 +1963,8 @@ type BinaryState = {
 function decisionToState(d: BinaryDecision, extra: Partial<BinaryState>): BinaryState {
   return {
     state: "NO_TRADE", direction: d.direction, strength: d.strength, score: d.score,
+    tier: d.tier, tierStats: d.tierStats, setupKind: d.setupKind, rank: d.rank,
+    infoOnly: d.infoOnly,
     probability: d.probability, decisionSource: d.decisionSource,
     reasonCode: d.reasonCode, reason: d.reason, warnings: d.warnings,
     checks: d.checks, htfAgree: d.htfAgree, htfTotal: d.htfTotal,
@@ -1831,29 +1979,28 @@ function decisionToState(d: BinaryDecision, extra: Partial<BinaryState>): Binary
 function confirmConditions(ex: Exhaustion, model: MlAssessment): { confirm: string[]; cancel: string[] } {
   const confirm: string[] = [];
   const cancel: string[] = [];
-  if (model.status === "candidate") {
-    confirm.push(model.gate === "mean_reversion"
+  const a = model.status === "assessed" ? model : null;
+  if (a?.kind === "candidate") {
+    confirm.push(a.gate === "mean_reversion"
       ? "Candle Bollinger band se bahar hi band ho aur RSI extreme par rahe — setup band hone tak qaim rahe."
       : "Candle isi stretch ke saath band ho jaye — thakan band hone tak qaim rahe.");
   } else {
-    const need = SIGNAL_RULES.minScore - ex.score;
-    confirm.push(need > 0
-      ? `Candle band hone par stretch score ${ex.score} se barh kar 3 ya zyada ho jaye, ya price Bollinger band se bahar RSI extreme ke saath band ho.`
-      : "Candle isi stretch ke saath band ho jaye.");
+    confirm.push("Candle band hone par stretch barh jaye, ya price Bollinger band se bahar RSI extreme ke saath band ho.");
     for (const c of ex.checks) {
       if (c.points === 0 && c.key === "rsi") confirm.push("RSI 35 ke neeche ya 65 ke upar band ho.");
       if (c.points === 0 && c.key === "body") confirm.push("Candle ki body ATR ke 0.8 guna se bari band ho.");
       if (c.points === 0 && c.key === "ema50") confirm.push("Price EMA50 se 2.5 ATR door band ho.");
     }
   }
-  // The filter runs on the closed candle, so a pre-alert can't promise it.
-  confirm.push("Band candle par ML filter bhi pass ho — ye aakhri check candle band hone par hi hota hai.");
-  cancel.push("Candle wapas beech mein band ho jaye aur setup khatam ho jaye.");
-  cancel.push("ML filter band candle ko kamzor hisse mein rakhe — phir bot trade nahi dega, chahe setup dikh raha ho.");
+  // Darja band candle par dobara nikalta hai, is liye pre-alert us ka waada
+  // nahi kar sakta. Chalti candle par setup band candle se kam milta hai
+  // (5m ke pehle minute mein gate 5.9% tha, band honay par 8.4%), to darja
+  // upar bhi ja sakta hai aur neeche bhi.
+  confirm.push("Band candle par darja THEEK ya MAZBOOT rahe — ye aakhri check candle band hone par hi hota hai.");
+  cancel.push("Candle wapas beech mein band ho jaye aur darja KAMZOR ho jaye — phir bot saaf kahay ga ke ye trade chhor do.");
   cancel.push("Entry ke waqt koi high-impact news aa jaye (blackout).");
   return { confirm, cancel };
 }
-
 
 // ---------------------------------------------------------------------------
 // ECONOMIC NEWS — calendar, blackout, and a signal for BOTH the news candle
@@ -2331,6 +2478,11 @@ const noTradeCodeOut = z.enum([
 const binaryOut = z.object({
   state: z.enum(["PRE_ALERT", "CONFIRMED", "CANCELLED", "NO_TRADE", "CONFIRM_PENDING"]),
   direction: z.enum(["BUY", "SELL"]).nullable(),
+  tier: z.enum(["mazboot", "theek", "kamzor"]).nullable(),
+  tierStats: z.object({ winPct: z.number(), n: z.number(), scope: z.string() }).nullable(),
+  setupKind: z.enum(["candidate", "near", "ml_only"]).nullable(),
+  rank: z.number().nullable(),
+  infoOnly: z.boolean(),
   strength: z.enum(["kamzor", "medium", "mazboot"]).nullable(),
   score: z.number(),
   probability: z.number().nullable(),
@@ -2385,7 +2537,7 @@ const forexPlanOut = z.object({
 });
 
 const forexOut = z.object({
-  interval: z.enum(["15m", "1h"]),
+  interval: z.enum(TIMEFRAMES),
   state: z.enum(["SIGNAL", "NO_TRADE"]),
   reasonCode: noTradeCodeOut.nullable(),
   reason: z.string().nullable(),
@@ -2578,11 +2730,46 @@ function sourceLabel(symbol: SymbolId): string {
   return isForex(symbol) ? "Yahoo Finance" : "Coinbase";
 }
 
-async function fetchCandlesFor(symbol: SymbolId, interval: "1m" | "5m" | "15m" | "60m"): Promise<Candle[]> {
-  const sec = interval === "1m" ? 60 : interval === "5m" ? 300 : interval === "15m" ? 900 : 3600;
-  return isForex(symbol)
-    ? fetchYahooCandles(FOREX_TICKERS[symbol], interval, sec)
-    : fetchCandles(symbol as CryptoId, sec);
+/**
+ * Candles for any timeframe, from whichever source the pair lives on.
+ *
+ * Neither feed sells the whole list. Yahoo has no 10m, Coinbase has no 10m,
+ * 30m or 4H, and Yahoo's own 4h boundaries move with US daylight saving
+ * (00/04/08 UTC in winter, 23/03/07 in summer, gold on 05/09/13), so a
+ * "candle band hoti hai..." promise off it would be wrong half the year and
+ * different per pair. Those four are therefore aggregated here into
+ * epoch-aligned buckets by the same function the training data used - see
+ * aggregateCandles in ml/features.js. Ranges are chosen so every timeframe
+ * comes back with about 320 candles, which the model (200 minimum) and the
+ * indicators both need; a 5-day range at 30m would have given about 170.
+ */
+async function fetchCandlesFor(symbol: SymbolId, interval: Timeframe | "60m"): Promise<Candle[]> {
+  const tf: Timeframe = interval === "60m" ? "1h" : interval;
+  const sec = TIMEFRAME_SEC[tf];
+  if (isForex(symbol)) {
+    const ticker = FOREX_TICKERS[symbol];
+    const plan: Record<Timeframe, { iv: string; sub: number; range: string; keep: number }> = {
+      "1m": { iv: "1m", sub: 60, range: "2d", keep: 320 },
+      "5m": { iv: "5m", sub: 300, range: "5d", keep: 320 },
+      "10m": { iv: "5m", sub: 300, range: "1mo", keep: 760 },
+      "15m": { iv: "15m", sub: 900, range: "1mo", keep: 320 },
+      "30m": { iv: "30m", sub: 1800, range: "1mo", keep: 320 },
+      "1h": { iv: "60m", sub: 3600, range: "3mo", keep: 320 },
+      "4h": { iv: "60m", sub: 3600, range: "6mo", keep: 1500 },
+    };
+    const q = plan[tf];
+    const src = await fetchYahooCandles(ticker, q.iv, q.sub, { range: q.range, keep: q.keep });
+    return q.sub === sec ? src : (aggregateCandles(src, q.sub * 1000, sec * 1000) as Candle[]).slice(-320);
+  }
+  const plan: Record<Timeframe, { sub: number; wanted: number }> = {
+    "1m": { sub: 60, wanted: 320 }, "5m": { sub: 300, wanted: 320 },
+    "10m": { sub: 300, wanted: 680 }, "15m": { sub: 900, wanted: 320 },
+    "30m": { sub: 900, wanted: 680 }, "1h": { sub: 3600, wanted: 320 },
+    "4h": { sub: 3600, wanted: 1320 },
+  };
+  const q = plan[tf];
+  const src = await fetchCandles(symbol as CryptoId, q.sub, q.wanted);
+  return q.sub === sec ? src : (aggregateCandles(src, q.sub * 1000, sec * 1000) as Candle[]).slice(-320);
 }
 
 type PairAnalysis = {
@@ -2596,20 +2783,47 @@ type PairAnalysis = {
   source: string;
   htfs: HtfSeries[];
   calendar: CalendarResult;
+  /** Sirf 5m par: direction model ki 4 cross-asset features. */
+  dxyCandles: Candle[] | null;
 };
 
-async function fetchPairAnalysis(symbol: SymbolId, interval: "1m" | "5m"): Promise<PairAnalysis> {
-  const intervalSec = interval === "1m" ? 60 : 300;
-  const htfSpec: { label: string; interval: "5m" | "15m" | "60m"; sec: number }[] =
-    interval === "1m"
-      ? [{ label: "5m", interval: "5m", sec: 300 }, { label: "15m", interval: "15m", sec: 900 }]
-      : [{ label: "15m", interval: "15m", sec: 900 }, { label: "1h", interval: "60m", sec: 3600 }];
+// Baray timeframe maloomat hain, veto nahi — hard filter test kiya gaya tha
+// aur wo signals ka bara hissa kha jata tha. 30m ke liye 15m HTF ka koi
+// matlab nahi, is liye har timeframe ke apne do baray timeframe hain.
+const HTF_SPEC: Record<BinaryInterval, { label: string; interval: Timeframe }[]> = {
+  "1m": [{ label: "5m", interval: "5m" }, { label: "15m", interval: "15m" }],
+  "5m": [{ label: "15m", interval: "15m" }, { label: "1h", interval: "1h" }],
+  "10m": [{ label: "30m", interval: "30m" }, { label: "1h", interval: "1h" }],
+  "15m": [{ label: "1h", interval: "1h" }, { label: "4h", interval: "4h" }],
+  "30m": [{ label: "1h", interval: "1h" }, { label: "4h", interval: "4h" }],
+};
+
+// DXY har 5m request par dobara laana bekar hai: scan mein 21 pairs hain aur
+// DXY un sab ke liye ek hi series hai. 30 second ka cache, aur cache candle
+// ki hadd paar nahi karta kyunke chalti candle hi feature hai.
+let dxyCache: { at: number; promise: Promise<Candle[]> } | null = null;
+function fetchDxy5m(): Promise<Candle[]> {
+  const now = Date.now();
+  const boundary = Math.floor(now / 300_000) * 300_000;
+  if (dxyCache && dxyCache.at >= boundary && now - dxyCache.at < 30_000) return dxyCache.promise;
+  const promise = fetchCandlesFor("DXY", "5m").catch(() => [] as Candle[]);
+  dxyCache = { at: now, promise };
+  return promise;
+}
+
+async function fetchPairAnalysis(symbol: SymbolId, interval: BinaryInterval): Promise<PairAnalysis> {
+  const intervalSec = TIMEFRAME_SEC[interval];
+  const htfSpec = HTF_SPEC[interval];
   // Everything in parallel, and the clock is read afterwards: prepSeconds
   // has to describe the moment the member sees the answer, not the moment
-  // the server started fetching.
-  const [candles, calendar, ...htfCandles] = await Promise.all([
+  // the server started fetching. HTF na aaye to signal phir bhi banta hai —
+  // wo maloomat hai, darja us se nahi banta, aur 4H crypto par Coinbase ki
+  // kai requests lagti hain to ek HTF ki nakami poora jawab nahi girani
+  // chahiye.
+  const [candles, calendar, dxyCandles, ...htfCandles] = await Promise.all([
     fetchCandlesFor(symbol, interval), fetchCalendar(),
-    ...htfSpec.map((spec) => fetchCandlesFor(symbol, spec.interval)),
+    interval === "5m" ? fetchDxy5m() : Promise.resolve(null),
+    ...htfSpec.map((spec) => fetchCandlesFor(symbol, spec.interval).catch(() => [] as Candle[])),
   ]);
   let nowMs = Date.now();
   // Fetching across a candle boundary leaves the last candle closed and no
@@ -2621,7 +2835,7 @@ async function fetchPairAnalysis(symbol: SymbolId, interval: "1m" | "5m"): Promi
     live = await fetchCandlesFor(symbol, interval).catch(() => live);
     nowMs = Date.now();
   }
-  const htfs = htfSpec.map((spec, i) => htfSeriesFrom(spec.label, htfCandles[i] ?? [], spec.sec, nowMs));
+  const htfs = htfSpec.map((spec, i) => htfSeriesFrom(spec.label, htfCandles[i] ?? [], TIMEFRAME_SEC[spec.interval], nowMs));
 
   const a = analyze(live, intervalSec, nowMs, htfs);
   const signalCandle = live[a.signalIndex];
@@ -2629,7 +2843,7 @@ async function fetchPairAnalysis(symbol: SymbolId, interval: "1m" | "5m"): Promi
   const forming = live[a.closedCount];
   const lastCandle = live[live.length - 1];
   const stale = lastCandle ? nowMs - lastCandle.t > intervalSec * 1000 * 3 : false;
-  return { candles: live, a, nowMs, signalCandle, forming, stale, forex: isForex(symbol), source: sourceLabel(symbol), htfs, calendar };
+  return { candles: live, a, nowMs, signalCandle, forming, stale, forex: isForex(symbol), source: sourceLabel(symbol), htfs, calendar, dxyCandles };
 }
 
 /**
@@ -2639,20 +2853,21 @@ async function fetchPairAnalysis(symbol: SymbolId, interval: "1m" | "5m"): Promi
  */
 function binaryStateFor(args: {
   symbol: SymbolId;
-  interval: "1m" | "5m";
+  interval: BinaryInterval;
   pair: PairAnalysis;
   phase: "generate" | "confirm";
   confirmCandleAt?: string;
 }): BinaryState {
   const { symbol, interval, pair } = args;
-  const intervalSec = interval === "1m" ? 60 : 300;
+  const intervalSec = TIMEFRAME_SEC[interval];
   const { a, candles, nowMs } = pair;
+  const khaali = { tier: null, tierStats: null, setupKind: null, rank: null, infoOnly: symbol === "DXY" } as const;
   const iso = (ms: number) => new Date(ms).toISOString();
 
   if (pair.stale || (!pair.forming && args.phase === "generate")) {
     const ex = exhaustionAt(candles.slice(0, a.closedCount), a.ind, a.signalIndex, a.adx);
     return {
-      state: "NO_TRADE", direction: null, strength: null, score: ex?.score ?? 0,
+      state: "NO_TRADE", direction: null, strength: null, score: ex?.score ?? 0, ...khaali,
       probability: null, decisionSource: "rules", reasonCode: "market_closed",
       reason: pair.forex
         ? "Market band hai — aakhri candle purani hai (weekend ya session band). Band market par signal dena andaza hai. Crypto 24/7 khula hai, ya forex ke khulne ka intezar karo."
@@ -2673,7 +2888,7 @@ function binaryStateFor(args: {
       // The feed has not published the closed candle yet. The client may
       // retry this one confirm a few times; it is not a refresh loop.
       return {
-        state: "CONFIRM_PENDING", direction: null, strength: null, score: 0,
+        state: "CONFIRM_PENDING", direction: null, strength: null, score: 0, ...khaali,
         probability: null, decisionSource: "rules", reasonCode: null,
         reason: "Candle band ho gayi hai lekin feed ne abhi band candle nahi di. Chand second mein dobara check karo.",
         warnings: [], checks: [], htfAgree: 0, htfTotal: pair.htfs.length,
@@ -2695,23 +2910,30 @@ function binaryStateFor(args: {
     const d = decideBinary({
       symbol, interval, candleTimeMs: candle.t, intervalSec, htfs: pair.htfs,
       exhaustion: ex, newsBlock: news.block, newsWarning: news.warning,
-      model: assessMl({ symbol, interval, intervalSec, candles: candles.slice(0, idx + 1) }),
+      model: assessMl({ symbol, interval, intervalSec, candles: candles.slice(0, idx + 1), dxyCandles: pair.dxyCandles }),
     });
     const lateBySeconds = Math.max(0, Math.round((nowMs - entryMs) / 1000));
     // Entry is the candle that just opened. Past a quarter of it, the price
-    // the member gets is no longer the price the signal was about.
-    const stillTradeable = d.kind === "SIGNAL" && lateBySeconds <= intervalSec / 4;
+    // the member gets is no longer the price the signal was about. KAMZOR
+    // kabhi tradeable nahi hota, chahe confirmation kitni hi jaldi aaye.
+    const stillTradeable = d.kind === "SIGNAL" && d.tier !== "kamzor" && lateBySeconds <= intervalSec / 4;
+    const taraf = d.direction === "BUY" ? "UPAR" : "NEECHE";
     return decisionToState(d, {
+      // Cancel sirf rukawat par hai. Darja gir jaye to ye cancel nahi hai —
+      // direction aur final darja dono jatay hain, aur screen kehti hai ke
+      // candle beech mein band hui.
       state: d.kind === "SIGNAL" ? "CONFIRMED" : "CANCELLED",
       candleTime: iso(candle.t), confirmAt: iso(entryMs), entryAt: iso(entryMs),
       entryPrice: candles[idx + 1]?.o ?? null,
       prepSeconds: 0, lateBySeconds, stillTradeable,
-      headline: d.kind === "SIGNAL"
-        ? stillTradeable
-          ? `${d.direction === "BUY" ? "UPAR" : "NEECHE"} — abhi lo, entry candle khul chuki hai`
-          : `${d.direction === "BUY" ? "UPAR" : "NEECHE"} tha, lekin entry candle ka ${lateBySeconds} second guzar gaya — ye trade chhor do`
-        : "Signal cancel — candle us tarah band nahi hui",
-      warnings: [...d.warnings, ...(d.kind === "SIGNAL" && !stillTradeable
+      headline: d.kind !== "SIGNAL"
+        ? "Rukawat aa gayi — ye trade nahi hai"
+        : d.tier === "kamzor"
+          ? `${taraf}, lekin KAMZOR — ye trade chhor do`
+          : stillTradeable
+            ? `${taraf} — abhi lo, entry candle khul chuki hai`
+            : `${taraf} tha, lekin entry candle ka ${lateBySeconds} second guzar gaya — ye trade chhor do`,
+      warnings: [...d.warnings, ...(d.kind === "SIGNAL" && d.tier !== "kamzor" && !stillTradeable
         ? ["Der ho gayi hai. Guzri hui entry ke peeche bhagna backtest mein shamil nahi tha."] : [])],
     });
   }
@@ -2726,7 +2948,7 @@ function binaryStateFor(args: {
   // Provisional: the forming candle stands in as the last candle, exactly
   // as the exhaustion score already treats it. The confirmation reruns this
   // on the closed candle, which is the only version that can become a trade.
-  const model = assessMl({ symbol, interval, intervalSec, candles: candles.slice(0, a.closedCount + 1) });
+  const model = assessMl({ symbol, interval, intervalSec, candles: candles.slice(0, a.closedCount + 1), dxyCandles: pair.dxyCandles });
   const d = decideBinary({
     symbol, interval, candleTimeMs: forming.t, intervalSec, htfs: pair.htfs,
     exhaustion: ex, newsBlock: news.block, newsWarning: news.warning, model,
@@ -2735,56 +2957,58 @@ function binaryStateFor(args: {
     candleTime: iso(forming.t), confirmAt: iso(confirmMs), entryAt: iso(confirmMs),
     prepSeconds, prepTooShort: prepSeconds < 10,
   };
-  if (d.reasonCode === "news_blackout" || d.reasonCode === "data_unreliable" || d.reasonCode === "session_excluded" || d.reasonCode === "low_volatility")
-    return decisionToState(d, { ...timing, state: "NO_TRADE", headline: d.reasonCode === "news_blackout" ? "NEWS — TRADE MAT LO" : "NO TRADE" });
-
-  // Pre-alerts are deliberately broader than signals. A forming setup the
-  // filter hasn't passed yet, or a stretch one point short, is exactly what
-  // a member needs warning about — the filter gets its say at the close.
-  // Without this the 0.55 cut would make the bot look dead between setups.
-  const nearRule = ex.score >= 2 && ex.direction && (ex.direction === "BUY" ? ex.sell === 0 : ex.buy === 0)
-    ? ex.direction : null;
-  const alertDirection = model.status === "candidate" ? model.direction : nearRule;
-  if (!alertDirection)
+  if (d.kind !== "SIGNAL")
     return decisionToState(d, {
-      ...timing, state: "NO_TRADE", direction: null,
-      headline: "NO TRADE — is candle par setup nahi ban raha",
-      reason: (d.reason ?? "").trim(),
+      ...timing, state: "NO_TRADE",
+      headline: d.reasonCode === "news_blackout" ? "NEWS — TRADE MAT LO"
+        : d.reasonCode === "session_excluded" ? "ROLLOVER — is waqt forex nahi"
+        : "Is pair par jawab nahi mil sakta",
     });
 
   const { confirm, cancel } = confirmConditions(ex, model);
+  const kamzor = d.tier === "kamzor";
   return decisionToState(d, {
     ...timing,
     state: "PRE_ALERT",
-    direction: alertDirection,
-    strength: d.strength ?? "kamzor",
     reasonCode: null, reason: null,
     whatWouldConfirm: confirm, whatWouldCancel: cancel,
-    headline: `TAYYAR RAHO — ${symbol} ${alertDirection === "BUY" ? "UPAR" : "NEECHE"} ban sakta hai`,
+    headline: kamzor
+      ? `${symbol} ${d.direction === "BUY" ? "UPAR" : "NEECHE"} — lekin KAMZOR, is par trade mat lo`
+      : `TAYYAR RAHO — ${symbol} ${d.direction === "BUY" ? "UPAR" : "NEECHE"} ban sakta hai`,
     warnings: [...d.warnings,
-      "Ye signal NAHI hai. Candle abhi chal rahi hai aur kahin bhi band ho sakti hai — tayyari kar lo, entry confirmation ke baad hi lo.",
-      ...(timing.prepTooShort ? [`Sirf ${prepSeconds} second bache hain — tayyari ka waqt bohat kam hai. Agar broker khula nahi hai to ye trade chhor do.`] : []),
+      kamzor
+        ? "Candle abhi chal rahi hai, to band honay tak darja badal sakta hai. Candle ke aakhri hisse mein dobara GENERATE karo — setup aksar wahin banta hai."
+        : "Ye signal NAHI hai. Candle abhi chal rahi hai aur kahin bhi band ho sakti hai — tayyari kar lo, entry confirmation ke baad hi lo.",
+      ...(!kamzor && timing.prepTooShort ? [`Sirf ${prepSeconds} second bache hain — tayyari ka waqt bohat kam hai. Agar broker khula nahi hai to ye trade chhor do.`] : []),
+      // 30m par TAYYAR RAHO aadha ghanta pehle aata hai. Itni dair mein
+      // chalti candle kahin bhi band ho sakti hai, to confirm ka waqt aur
+      // ye baat dono saaf honi chahiyein, warna member aadha ghanta pehle
+      // trade le lay ga.
+      ...(!kamzor && intervalSec >= 900
+        ? [`Ye ${interval} ki candle hai aur confirmation ${Math.round(prepSeconds / 60)} minute baad aayegi, candle band honay par. Itni dair mein candle kahin bhi band ho sakti hai — abhi trade mat lagao, sirf tayyari karo.`]
+        : []),
     ],
   });
 }
-
 /**
  * Record a CONFIRMED signal in the live log (once per candle) and settle old
- * pending rows. NO TRADE and pre-alerts are never logged — logging them was
- * how v1's log filled with trades nobody should have taken. Settlement now
+ * pending rows. Sirf MAZBOOT aur THEEK jatay hain: KAMZOR log mein aaye to
+ * log ka Win% usi se bhar jayega aur phir koi number qaabil-e-bharosa nahi
+ * rahay ga. Pre-alerts bhi kabhi nahi — logging them was how v1's log
+ * filled with trades nobody should have taken. Settlement now
  * judges the entry candle against its own open, which is the price a member
  * actually got.
  */
 async function recordSignal(
   symbol: SymbolId,
-  interval: "1m" | "5m",
+  interval: BinaryInterval,
   intervalSec: number,
   candles: Candle[],
   binary: BinaryState,
   nowMs: number,
 ): Promise<void> {
   const db = getDb();
-  if (binary.state === "CONFIRMED" && binary.direction && binary.candleTime && (binary.lateBySeconds ?? 0) <= intervalSec) {
+  if (binary.state === "CONFIRMED" && binary.tier !== "kamzor" && binary.tier && binary.direction && binary.candleTime && (binary.lateBySeconds ?? 0) <= intervalSec) {
     const candleTime = Date.parse(binary.candleTime);
     const sig = candles.find((c) => c.t === candleTime);
     await db
@@ -2793,7 +3017,11 @@ async function recordSignal(
         symbol, interval, candleTime,
         direction: binary.direction,
         entryPrice: binary.entryPrice ?? sig?.c ?? 0,
-        confidence: binary.score, // exhaustion score, the real number
+        // Darja, 19 Dec 2026 se: 3 = MAZBOOT, 2 = THEEK. Is se purani rows
+        // mein yahan exhaustion score tha (0-5), to purani rows ko darja
+        // mat parho. Alag column is liye nahi banaya ke deploy ke saath DB
+        // migration bhi chalani parti; UI ye field parhti hi nahi.
+        confidence: binary.tier === "mazboot" ? 3 : 2,
         outcome: "pending",
       })
       .onConflictDoNothing();
@@ -3177,11 +3405,11 @@ export const Actions = {
 
   getSignal: defineAction({
     description:
-      "One user action, one answer, and never a signal for a candle already running. phase=generate reads the forming candle and returns TAYYAR RAHO (provisional direction, what would confirm or cancel it, confirmAt/entryAt/prepSeconds) or NO TRADE with an Urdu reason; the client then makes ONE scheduled phase=confirm call at candle close with confirmCandleAt, which returns CONFIRMED or CANCELLED. Direction comes from a rule gate (exhaustion, plus Bollinger+RSI mean-reversion on 5m) filtered by an ML model trained only on past candles — the model never picks a direction alone, and EUR/USD, GBP/USD 1m and forex from 21:00 UTC return NO TRADE because the model never trained on them. The v1 strategy vote stays as a display checklist. Also returns a 15m/1H forex plan or its own NO TRADE, the news calendar state, real research backtest numbers, chart candles and the live log.",
+      "One user action, one answer, and never a signal for a candle already running. Binary runs 1m/5m/10m/15m/30m. phase=generate reads the forming candle and always returns a direction with its tier — MAZBOOT, THEEK or KAMZOR, each carrying that tier measured out-of-sample win% and sample — unless the market is closed, the data did not arrive, or a named obstacle applies (news blackout, rollover, a feed the model never trained on). KAMZOR is a coin flip after payout, so the client greys it out and gives it no entry countdown. THEEK and MAZBOOT are TAYYAR RAHO pre-alerts, and the client then makes ONE scheduled phase=confirm call at candle close, which returns the final tier on the closed candle rather than an empty cancellation. Also returns a forex plan on any of seven timeframes (1m-4H) or the reason there is no plan, the news calendar state, real research backtest numbers, chart candles and the live log, which only ever holds THEEK and MAZBOOT confirmations.",
     request: z.object({
       symbol: z.enum(SYMBOLS).default("BTC-USD"),
-      interval: z.enum(["1m", "5m"]).default("1m"),
-      forexInterval: z.enum(["15m", "1h"]).default("15m"),
+      interval: z.enum(BINARY_INTERVALS).default("1m"),
+      forexInterval: z.enum(TIMEFRAMES).default("15m"),
       phase: z.enum(["generate", "confirm"]).default("generate"),
       confirmCandleAt: z.string().max(40).optional(),
       key: z.string().max(64).default(""),
@@ -3196,7 +3424,7 @@ export const Actions = {
       if (!adminKeyOk(args.key) && !(await memberKeyOk(args.key, args.deviceId, false))) {
         return { ok: false, error: "Key accept nahi hui — apni personal key se login karke dobara try karo.", data: null };
       }
-      const intervalSec = args.interval === "1m" ? 60 : 300;
+      const intervalSec = TIMEFRAME_SEC[args.interval];
       try {
         const pair = await fetchPairAnalysis(args.symbol, args.interval);
         const { candles, a, signalCandle, forming, nowMs, forex } = pair;
@@ -3213,18 +3441,18 @@ export const Actions = {
         } catch { /* signal phir bhi jayega, log khaali dikhega */ }
 
         const fxInterval = args.forexInterval;
-        const fxCandles = await fetchCandlesFor(args.symbol, fxInterval === "1h" ? "60m" : "15m").catch(() => [] as Candle[]);
+        const fxCandles = await fetchCandlesFor(args.symbol, fxInterval).catch(() => [] as Candle[]);
         const fxNews = newsCheckForPair(pair.calendar, args.symbol, nowMs);
         const forexResult = fxCandles.length
           ? forexPlanFromCandles({
               symbol: args.symbol, interval: fxInterval, candles: fxCandles,
-              intervalSec: fxInterval === "1h" ? 3600 : 900, nowMs,
+              intervalSec: TIMEFRAME_SEC[fxInterval], nowMs,
               newsBlock: fxNews.block, newsWarning: fxNews.warning,
             })
           : {
               interval: fxInterval, state: "NO_TRADE" as const, reasonCode: "structure_unclear" as const,
               reason: "Is timeframe ki candles nahi aayen — plan nahi ban sakta.", warnings: [],
-              candleTime: null, plan: null, backtestNote: FOREX_BACKTEST_NOTE,
+              candleTime: null, plan: null, backtestNote: FOREX_BACKTEST_NOTES[fxInterval],
             };
 
         const chartEnd = Math.min(candles.length, a.closedCount + 1);
@@ -3307,10 +3535,10 @@ export const Actions = {
 
   scanPair: defineAction({
     description:
-      "Scans ONE pair for the all-pairs scan using the identical generate-phase logic as getSignal, so the scan can never disagree with the signal screen. Returns PRE_ALERT with its score and confirm time, or NO TRADE with the reason — a scan that finds nothing is a real answer, not a failure. Rank pre-alerts by strength, then score.",
+      "Scans ONE pair for the all-pairs scan using the identical generate-phase logic as getSignal, so the scan can never disagree with the signal screen. Every pair with data comes back with a direction, a tier and a rank, so the client can always show a ranking instead of an empty screen; closed and blocked pairs carry their reason, and DXY is marked infoOnly because it does not trade on the broker. Rank by rank alone — being first is not a recommendation when the best tier on offer is KAMZOR, and the client says so.",
     request: z.object({
       symbol: z.enum(SYMBOLS),
-      interval: z.enum(["1m", "5m"]).default("1m"),
+      interval: z.enum(BINARY_INTERVALS).default("1m"),
       key: z.string().max(64).default(""),
       deviceId: z.string().max(128).default(""),
     }),
@@ -3358,6 +3586,155 @@ export const Actions = {
       } catch (e) {
         return { ok: false, error: e instanceof Error ? e.message : "Data load nahi hua. Dobara try karo.", data: null };
       }
+    },
+  }),
+
+  getOtcSignal: defineAction({
+    description:
+      "OTC signal from real broker candles the backend fetches itself (OTCharts Quotex book, server/src/otc-feed.ts) — the member taps nothing in by hand any more. One GENERATE, one request: the client never polls this, because the feed has a request quota and a polling panel would burn it. Without OTCHARTS_API_KEY the answer is NOT_CONNECTED with a plain professional line and no invented signal. A pair the broker has closed (open === false), a stale feed, or a gap in the last ten closed candles also means no direction, because the price may still be moving on a book nobody can trade. The reading itself is the untested fade/pattern set in otc-strategies.ts, so no win percentage and no confidence number ever goes out with it — live-market percentages would be a different claim that nobody has tested on OTC.",
+    request: z.object({
+      pair: z.string().max(40).default("EUR/USD OTC"),
+      interval: z.enum(OTC_TIMEFRAMES).default("1m"),
+      key: z.string().max(64).default(""),
+      deviceId: z.string().max(128).default(""),
+    }),
+    response: z.object({
+      ok: z.boolean(),
+      error: z.string().nullable(),
+      data: z.object({
+        pair: z.string(),
+        interval: z.string(),
+        intervalSec: z.number(),
+        state: z.enum(["SIGNAL", "NO_SETUP", "CLOSED", "NOT_CONNECTED", "ERROR"]),
+        code: z.string().nullable(),
+        message: z.string().nullable(),
+        detail: z.string().nullable(),
+        retryable: z.boolean(),
+        direction: z.enum(["BUY", "SELL"]).nullable(),
+        // Chalti candle par parha gaya hai, to band honay par badal sakta hai.
+        provisional: z.boolean(),
+        entryAt: z.string().nullable(),
+        candleTime: z.string().nullable(),
+        price: z.number().nullable(),
+        priceDecimals: z.number(),
+        payout: z.number().nullable(),
+        source: z.string().nullable(),
+        candleCount: z.number(),
+        gaps: z.object({ runs: z.number(), missingBars: z.number() }).nullable(),
+        fired: z.array(z.object({
+          name: z.string(), direction: z.enum(["BUY", "SELL"]), reason: z.string(),
+        })),
+        candles: z.array(candleOut),
+        note: z.string(),
+      }).nullable(),
+    }),
+    async handler(args) {
+      if (!adminKeyOk(args.key) && !(await memberKeyOk(args.key, args.deviceId, false))) {
+        return { ok: false, error: "Key accept nahi hui — apni personal key se login karke dobara try karo.", data: null };
+      }
+      const interval: OtcTimeframe = args.interval;
+      const intervalSec = TIMEFRAME_SEC[interval];
+      const known = OTC_PAIRS.find((x) => x.id === args.pair);
+      // Har jawab ke saath jaati hai. OTC ka apna test abhi hua hi nahi,
+      // kyunke asal candles hamare paas theen hi nahi, to koi percentage
+      // yahan se nahi jayega.
+      const note =
+        "OTC par koi Win% nahi dikhaya jata, kyunke in tareeqon ka asal OTC candles par test abhi hua hi nahi hai. Live market ke numbers yahan lagana jhoot hoga — OTC broker ki apni banayi hui qeemat hai. Data aatay hi pehle in ka test hoga, phir number aayega.";
+      const base = {
+        pair: args.pair, interval, intervalSec,
+        code: null as string | null, message: null as string | null,
+        detail: null as string | null, retryable: false,
+        direction: null as "BUY" | "SELL" | null, provisional: false,
+        entryAt: null as string | null, candleTime: null as string | null,
+        price: null as number | null, priceDecimals: known?.decimals ?? 5,
+        payout: null as number | null, source: null as string | null,
+        candleCount: 0, gaps: null as { runs: number; missingBars: number } | null,
+        fired: [] as { name: string; direction: "BUY" | "SELL"; reason: string }[],
+        candles: [] as { t: number; o: number; h: number; l: number; c: number }[],
+        note,
+      };
+
+      if (!otcFeedConfigured()) {
+        return {
+          ok: true, error: null,
+          data: {
+            ...base, state: "NOT_CONNECTED" as const, code: "no_key",
+            message: "OTC feed abhi connect nahi hai. Candles aatay hi ye panel khud signal dena shuru kar dega — tab tak yahan koi banaya hua signal nahi dikhaya jayega.",
+            detail: "OTCharts ki API key Netlify mein OTCHARTS_API_KEY ke naam se daalni hai. Free tier par mahinay ki 200 requests hain aur paanch instruments, to members ke liye API Lite ($15/mahina) chahiye hoga.",
+          },
+        };
+      }
+
+      const r = await fetchOtcCandles({ pair: args.pair, timeframe: interval });
+      if (!r.ok) {
+        return {
+          ok: true, error: null,
+          data: {
+            ...base,
+            state: r.code === "no_key" ? ("NOT_CONNECTED" as const) : ("ERROR" as const),
+            code: r.code, message: r.message, retryable: r.retryable,
+            detail: r.serverError,
+          },
+        };
+      }
+
+      const chart = r.candles.slice(-60).map((c) => ({ t: c.t, o: c.o, h: c.h, l: c.l, c: c.c }));
+      const last = r.candles[r.candles.length - 1];
+      const filled = {
+        ...base, pair: r.pair.id, priceDecimals: r.pair.decimals,
+        price: last?.c ?? null, payout: r.payout, source: r.source,
+        candleCount: r.candles.length, gaps: r.gaps, candles: chart,
+        candleTime: last ? new Date(last.t).toISOString() : null,
+      };
+
+      // Hafta ke dinon mein Quotex baray pairs ke OTC version band kar deta
+      // hai, lekin qeemat phir bhi chalti rehti hai jo koi trade nahi kar
+      // sakta. false ho to signal bilkul nahi.
+      if (r.open === false)
+        return { ok: true, error: null, data: { ...filled, state: "CLOSED" as const, code: "pair_closed",
+          message: `${r.pair.id} is waqt broker par band hai. Qeemat phir bhi chal rahi hoti hai, lekin us par trade nahi lagti, is liye bot signal nahi dega. Doosra pair chuno, ya weekend ka intezar karo.` } };
+      if (r.stale)
+        return { ok: true, error: null, data: { ...filled, state: "ERROR" as const, code: "stale", retryable: true,
+          message: "OTC feed purani hai — aakhri candle kaafi pehle ki hai. Purani candle par signal dena andaza hai. Thori dair baad dobara try karo." } };
+      if (r.closed.length < 30)
+        return { ok: true, error: null, data: { ...filled, state: "ERROR" as const, code: "few_candles", retryable: true,
+          message: `Is pair ki sirf ${r.closed.length} band candles aayen — indicators ke liye kaafi nahi hain. Doosra pair ya chhota timeframe try karo.` } };
+      // Tareeqay aakhri candles ko lagataar maan kar chaltay hain. Aakhri das
+      // band candles mein khaali jagah ho to "pichli candle" asal mein pichli
+      // hai hi nahi, aur breakout walay rule ko wohi shakal dhoka deti hai.
+      const recent = r.closed.slice(-10);
+      const gapRecent = recent.some((c, i) => i > 0 && c.t - (recent[i - 1]?.t ?? c.t) !== intervalSec * 1000)
+        || (r.forming != null && r.closed[r.closed.length - 1]?.t !== r.forming.t - intervalSec * 1000);
+      if (gapRecent)
+        return { ok: true, error: null, data: { ...filled, state: "ERROR" as const, code: "gaps", retryable: true,
+          message: "Feed ki aakhri candles mein khaali jagah hai, to pichli candle asal mein pichli hai hi nahi. Aisi series par signal nahi banega — thori dair baad dobara try karo, ya doosra pair lo.",
+          detail: `Poori series mein gaps: ${r.gaps.runs} jagah, ${r.gaps.missingBars} candles ghayab.` } };
+
+      // Chalti candle samet parho, jaisay binary panel karta hai. Sirf band
+      // candles parho to entry wali candle pehle se chal rahi hoti hai aur
+      // GENERATE aksar "der ho gayi" hi kehta. Is ki qeemat ye hai ke jawab
+      // provisional hai, aur screen ye kehti hai.
+      const series = r.forming ? [...r.closed, r.forming] : r.closed;
+      const reading = otcFadeReading(series);
+      const entryMs = (series[series.length - 1]?.t ?? Date.now()) + intervalSec * 1000;
+      const fired = reading.fired.map((f) => ({ name: f.name, direction: f.direction, reason: f.reason }));
+      if (!reading.direction)
+        return { ok: true, error: null, data: { ...filled, state: "NO_SETUP" as const, fired,
+          provisional: r.forming != null, entryAt: new Date(entryMs).toISOString(),
+          message: fired.length
+            ? "Tareeqay dono taraf hain aur koi taraf saaf nahi jeeti, is liye bot direction nahi bana raha. Agli candle par dobara dekho, ya doosra pair lo."
+            : "Is candle par koi setup nahi bana. Zabardasti ki direction yahan nahi milay gi — agli candle par dobara dekho." } };
+
+      return {
+        ok: true, error: null,
+        data: {
+          ...filled, state: "SIGNAL" as const, direction: reading.direction, fired,
+          provisional: r.forming != null, entryAt: new Date(entryMs).toISOString(),
+          detail: r.gaps.missingBars
+            ? `Purani series mein ${r.gaps.missingBars} candles ghayab hain (${r.gaps.runs} jagah), lekin aakhri das band candles lagataar hain.`
+            : null,
+        },
+      };
     },
   }),
 
@@ -3498,4 +3875,4 @@ export const Actions = {
 };
 
 /** Backtest/fixture access only — the Netlify route exposes Actions, not this. */
-export const __internalsForBacktest = { newsPairSignals, decideBinary, exhaustionAt, surpriseOf, eventRule, parseNewsValue, SIGNAL_RULES, assessMl, RESEARCH_BACKTEST };
+export const __internalsForBacktest = { newsPairSignals, decideBinary, exhaustionAt, surpriseOf, eventRule, parseNewsValue, SIGNAL_RULES, assessMl, RESEARCH_BACKTEST, fetchCandlesFor, forexPlanFromCandles, TIMEFRAMES, TIMEFRAME_SEC, FOREX_BACKTEST_NOTES };

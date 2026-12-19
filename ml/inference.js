@@ -73,7 +73,13 @@ export function predict(model, candles, intervalSec, pair, dxyCandles = null) {
 // The exhaustion half of the gate on its own. 1m uses only this (the 1m
 // candidate model did not rank cleanly, so 1m is exhaustion + direction-model
 // agreement — see REPORT.md); 5m uses the full gate below.
-export function exhaustionDirection(f) {
+// Exhaustion ke points, ML features se (ATR 14). Darja (MAZBOOT/THEEK/
+// KAMZOR) inhi points se banta hai — server ka display score ATR(10) use
+// karta hai, aur sarhad wali candle par dono ek point alag ho sakte hain,
+// is liye darja tay karne wali jagah sirf ye hai. `near` qareebi setup hai:
+// 2+ points, sirf ek taraf. Volatility ki hadd (atr_rank100) near par nahi
+// lagti — wo sirf gate ki hai, aur darjon ka naap isi tarah hua tha.
+export function exhaustionPoints(f) {
   const g = (k) => f.values[f.names.indexOf(k)];
   const rsi = g("rsi14") * 50 + 50;
   let buy = 0, sell = 0;
@@ -83,7 +89,17 @@ export function exhaustionDirection(f) {
   if (g("body_atr") >= 0.8) sell += g("body_atr") >= 1.3 ? 2 : 1;
   if (g("dist_ema50") <= -2.5) buy++;
   if (g("dist_ema50") >= 2.5) sell++;
-  return g("atr_rank100") >= 0.1
+  return {
+    buy, sell,
+    score: Math.max(buy, sell),
+    near: buy >= 2 && !sell ? 1 : sell >= 2 && !buy ? -1 : 0,
+    atrRank100: g("atr_rank100"),
+  };
+}
+
+export function exhaustionDirection(f) {
+  const { buy, sell, atrRank100 } = exhaustionPoints(f);
+  return atrRank100 >= 0.1
     ? buy >= 3 && !sell ? 1 : sell >= 3 && !buy ? -1 : 0
     : 0;
 }
