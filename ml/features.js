@@ -287,3 +287,44 @@ export function computeAll(candlesIn, intervalSec, pair = "") {
   const names = Object.keys(F);
   return { names, values: c.map((_, i) => names.map((k) => F[k][i])) };
 }
+
+// Build a timeframe the feed doesn't sell (10m from 5m, crypto 30m from 15m,
+// 4H from 1H) the same way the training data was built, so live candles and
+// backtested candles can't drift apart. Buckets are epoch-aligned - a 10m
+// candle opens at :00/:10/.../:50 and a 4H at 00/04/08/12/16/20 UTC no matter
+// where the source series starts - and a closed bucket is only emitted when
+// every sub-candle is present at its exact expected time. Half a candle with
+// a fake open is worse than a gap, because the gap is at least honest.
+//
+// The one exception is the newest bucket, which may be partial: that's the
+// still-forming candle, and the pre-alert needs it. It's kept only when it
+// starts at the bucket boundary and runs contiguously, and the caller already
+// decides closed-versus-forming from the clock, so nothing here can pass a
+// partial candle off as closed.
+//
+// Times may be seconds or milliseconds, as long as subInterval and interval
+// use the same unit as candle.t.
+export function aggregateCandles(candles, subInterval, interval) {
+  if (!candles?.length || interval % subInterval !== 0) return [];
+  const k = interval / subInterval;
+  const buckets = new Map();
+  for (const cd of candles) {
+    const b = Math.floor(cd.t / interval) * interval;
+    if (!buckets.has(b)) buckets.set(b, []);
+    buckets.get(b).push(cd);
+  }
+  const keys = [...buckets.keys()].sort((a, b) => a - b);
+  const out = [];
+  keys.forEach((b, idx) => {
+    const g = buckets.get(b).sort((x, y) => x.t - y.t);
+    const contiguousFromStart = g.every((cd, i) => cd.t === b + i * subInterval);
+    const complete = contiguousFromStart && g.length === k;
+    const forming = idx === keys.length - 1 && contiguousFromStart && g.length > 0 && g.length < k;
+    if (!complete && !forming) return;
+    out.push({
+      t: b, o: g[0].o, h: Math.max(...g.map((x) => x.h)), l: Math.min(...g.map((x) => x.l)),
+      c: g[g.length - 1].c, v: g.reduce((s, x) => s + (x.v || 0), 0),
+    });
+  });
+  return out;
+}
