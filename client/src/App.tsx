@@ -366,6 +366,7 @@ type SignalData = {
   setupKind: string | null;
   rank: number | null;
   infoOnly: boolean;
+  mtg: { winPct: number; n: number } | null;
   reasonCode: string | null;
   headline: string | null;
   scannerNote: string | null;
@@ -406,7 +407,7 @@ type SignalData = {
   emaFast: (number | null)[];
   emaSlow: (number | null)[];
   log: { id: number; candleTime: string; direction: Dir; entryPrice: number; confidence: number; outcome: string }[];
-  logStats: { total: number; wins: number; losses: number; pending: number; winPct: number | null };
+  logStats: { total: number; wins: number; losses: number; pending: number; winPct: number | null; winPct7d: number | null; n7d: number; winPct30d: number | null; n30d: number; losingStreak: number };
 };
 
 const numList = (v: unknown[]) => v.filter((x): x is number => typeof x === "number" && Number.isFinite(x));
@@ -513,6 +514,7 @@ function translateRealSignal(raw: Raw, wantMode: SignalMode): Raw {
     setupKind: pStr(bin, "setupKind"),
     rank: pNum(bin, "rank"),
     infoOnly: pBool(bin, "infoOnly") ?? false,
+    mtg: (() => { const m = asObj(pick(bin, "mtg")); const w = pNum(m, "winPct"); const n = pNum(m, "n"); return w != null && n != null ? { winPct: w, n } : null; })(),
     reasonCode: pStr(bin, "reasonCode"),
     headline: pStr(bin, "headline"),
     reason,
@@ -609,6 +611,7 @@ function normSignalData(rawIn: unknown, wantMode: SignalMode): SignalData {
     setupKind: pStr(raw, "setupKind"),
     rank: pNum(raw, "rank"),
     infoOnly: pBool(raw, "infoOnly") ?? false,
+    mtg: (() => { const m = asObj(pick(raw, "mtg")); const w = pNum(m, "winPct"); const n = pNum(m, "n"); return w != null && n != null ? { winPct: w, n } : null; })(),
     reasonCode: pStr(raw, "reasonCode"),
     headline: pStr(raw, "headline"),
     scannerNote: pStr(raw, "scannerNote"),
@@ -679,6 +682,9 @@ function normSignalData(rawIn: unknown, wantMode: SignalMode): SignalData {
         losses: pNum(s, "losses") ?? 0,
         pending: pNum(s, "pending") ?? 0,
         winPct: pNum(s, "winPct", "winRate"),
+        winPct7d: pNum(s, "winPct7d"), n7d: pNum(s, "n7d") ?? 0,
+        winPct30d: pNum(s, "winPct30d"), n30d: pNum(s, "n30d") ?? 0,
+        losingStreak: pNum(s, "losingStreak") ?? 0,
       };
     })(),
   };
@@ -709,6 +715,7 @@ type ScanRow = {
   setupKind: string | null;
   rank: number | null;
   infoOnly: boolean;
+  mtg: { winPct: number; n: number } | null;
   reasonCode: string | null;
 };
 
@@ -750,6 +757,7 @@ function normScanRow(rawIn: unknown, wantMode: SignalMode = "binary"): ScanRow {
     setupKind: pStr(raw, "setupKind"),
     rank: pNum(raw, "rank"),
     infoOnly: pBool(raw, "infoOnly") ?? false,
+    mtg: null,
     reasonCode: pStr(raw, "reasonCode"),
   };
 }
@@ -889,9 +897,96 @@ function expiryLabel(interval: string): string {
   return m[interval] ?? interval;
 }
 
+// TradingView embedded chart — Azan ki hidayat 22 Dec 2026: pair open
+// karein to neeche chart bhi open ho, taake idea ho kis candle par trade
+// leni hai. Pair/timeframe badalne par chart badal jata hai (key se iframe
+// dobara banta hai). Sirf chart hai, koi bojh nahi.
+const TV_SYMBOLS: Record<string, string> = {
+  "XAU/USD": "OANDA:XAUUSD", "XAG/USD": "OANDA:XAGUSD", "DXY": "TVC:DXY",
+  "BTC-USD": "COINBASE:BTCUSD", "ETH-USD": "COINBASE:ETHUSD", "SOL-USD": "COINBASE:SOLUSD",
+};
+function tvSymbol(id: string): string {
+  return TV_SYMBOLS[id] ?? `FX:${id.replace("/", "")}`;
+}
+function tvInterval(interval: string): string {
+  const m: Record<string, string> = { "1m": "1", "5m": "5", "10m": "10", "15m": "15", "30m": "30", "1H": "60", "4H": "240" };
+  return m[interval] ?? "5";
+}
+function TradingViewChart({ symbol, interval, hasOwnChart = false }: { symbol: string; interval: string; hasOwnChart?: boolean }) {
+  const sym = tvSymbol(symbol);
+  const src = `https://s.tradingview.com/widgetembed/?symbol=${encodeURIComponent(sym)}&interval=${tvInterval(interval)}&theme=dark&style=1&timezone=Asia%2FKarachi&locale=en&hide_top_toolbar=1&hide_legend=1&save_image=0&withdateranges=0`;
+  // Login ki zaroorat nahi — ye public embedded widget hai. Agar phir bhi
+  // load na ho (web page not available), khaali error kabhi nahi: bot ka
+  // apna candle chart neeche fallback hai.
+  const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    setLoaded(false); setFailed(false);
+    const id = window.setTimeout(() => setFailed((f) => f || true), 9000);
+    return () => window.clearTimeout(id);
+  }, [sym, interval]);
+  useEffect(() => { if (loaded) setFailed(false); }, [loaded]);
+  return (
+    <section aria-label="TradingView chart" className="gold-card mt-3 overflow-hidden rounded-[var(--radius)] bg-[var(--surface)]">
+      <h2 className="font-display px-3 pt-3 text-base font-bold">
+        TradingView Chart{" "}
+        <span className="font-mono text-xs font-medium text-[var(--dim)]">{pairLabel(symbol)} · {interval}</span>
+      </h2>
+      {failed && !loaded ? (
+        <p className="px-3 py-4 text-center text-sm text-[var(--dim)]">
+          TradingView chart load nahi hua. {hasOwnChart ? "Bot ka apna candle chart neeche hai — wahi candles hain jin par signal bana hai." : "GENERATE dabao, bot ka apna candle chart signal ke saath aa jayega."}
+        </p>
+      ) : (
+        <iframe
+          key={`${sym}-${interval}`}
+          title={`TradingView ${pairLabel(symbol)} ${interval}`}
+          src={src}
+          className="block h-[380px] w-full border-0"
+          loading="lazy"
+          allowFullScreen
+          onLoad={() => setLoaded(true)}
+        />
+      )}
+    </section>
+  );
+}
+
+/** Entry candle ka waqt bara aur saaf — chart dekh kar foran samajh aye
+ * konsi candle hai. Expiry band honay ka waqt bhi saath. */
+function EntryCandleLine({ entryMs, intervalSec, now }: { entryMs: number; intervalSec: number; now: number }) {
+  if (!Number.isFinite(entryMs)) return null;
+  const closeMs = entryMs + intervalSec * 1000;
+  const fmt = (ms: number) => new Date(ms).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+  return (
+    <p className="mt-3 rounded-xl bg-[var(--surface-2)] px-3 py-3 text-center text-lg font-bold leading-snug">
+      Trade is candle par: <span className="tnum font-mono" style={{ color: "var(--gold-bright)" }}>{fmt(entryMs)}</span> wali candle khulte hi
+      <span className="mt-0.5 block text-sm font-semibold text-[var(--dim)]">
+        Expiry: candle <span className="tnum font-mono">{fmt(closeMs)}</span> par band hogi
+        {entryMs > now ? <> · khulne mein <span className="tnum font-mono">{fmtCountdown(entryMs - now)}</span></> : null}
+      </span>
+    </p>
+  );
+}
+
 // Timeframe ki list, teeno panels ke liye ek hi. 360px par saat buttons bhi
 // poori aati hain kyunke label chhota hai (1m, 5m, …) — lambay "15 MINUTES"
 // walay buttons is list ko phone se bahar dhakel detay.
+
+/** MTG chance — sirf jahan backtest mein asal mein naapa gaya (5m crypto
+ * MAZBOOT/THEEK). Risk chhupana nahi: rakam dugni, risk dugna. */
+function MtgLine({ mtg }: { mtg: { winPct: number; n: number } | null }) {
+  if (!mtg)
+    return <p className="mt-2 text-center text-sm text-[var(--dim)]">MTG nahi — is setup par test mein MTG ka chance kamzor tha.</p>;
+  return (
+    <p className="mt-2 rounded-xl bg-[var(--surface-2)] px-3 py-2.5 text-center text-base font-bold">
+      MTG chance: <span className="tnum font-mono" style={{ color: "var(--gold-bright)" }}>{mtg.winPct.toFixed(1)}%</span>
+      <span className="block text-xs font-semibold text-[var(--dim)]">
+        Pehli trade haar jaye to agli candle par wahi direction test mein itni dafa jeeti ({mtg.n.toLocaleString("en-US")} haar par naapa). MTG mein rakam dugni hoti hai, risk bhi dugna — dono haar jayein to nuqsan pehli rakam ka 3 guna.
+      </span>
+    </p>
+  );
+}
+
 function TimeframePicker({
   options, value, onChange, label,
 }: {
@@ -2090,9 +2185,6 @@ const TIER_META: Record<Tier, { word: string; dots: string; color: string }> = {
 };
 
 /** KAMZOR par direction sarmayi hai — hara/laal khud ek sifarish hota hai. */
-const tierDirColor = (tier: Tier | null, d: Dir) =>
-  tier === "kamzor" ? "#8a94a6" : dirColorOf(d);
-
 function TierBadge({ tier, big = false }: { tier: Tier; big?: boolean }) {
   const m = TIER_META[tier];
   return (
@@ -2210,8 +2302,9 @@ function KamzorCard({
         </span>
       </div>
       <div className="mt-3 text-center">
-        <div className="font-display text-5xl font-bold leading-none" style={{ color: grey }}>
-          {dirWordFor("binary", d)} {d === "BUY" ? "↑" : "↓"}
+        <div className="font-display text-4xl font-bold leading-none" style={{ color: grey }}>TRADE NAHI</div>
+        <div className="mt-1.5 text-lg font-semibold" style={{ color: grey }}>
+          Andaza sirf {dirWordFor("binary", d)} {d === "BUY" ? "↑" : "↓"} hai
         </div>
         <div className="mt-2.5 flex justify-center"><TierBadge tier="kamzor" big /></div>
         <p className="mx-auto mt-3 max-w-md rounded-xl border border-[var(--border)] bg-[var(--surface-2)] px-3 py-3 text-base font-bold leading-relaxed">
@@ -2225,6 +2318,8 @@ function KamzorCard({
             </span>
           )}
         </p>
+        {!confirmed && <EntryCandleLine entryMs={nextMs} intervalSec={data.intervalSec} now={Date.now()} />}
+        {!confirmed && <MtgLine mtg={data.mtg} />}
         {!confirmed && Number.isFinite(nextMs) && (
           <p className="mt-2.5 text-sm text-[var(--dim)]">
             Agli candle <span className="tnum font-mono font-semibold text-[var(--text)]">{fmtClock(new Date(nextMs).toISOString())}</span> par.
@@ -2268,9 +2363,10 @@ function PreAlertCard({
         </div>
         <div className="mt-3 text-center">
           <div className="font-display text-4xl font-bold tracking-wide" style={{ color: "var(--wait)" }}>TAYYAR RAHO</div>
+          <div className="font-display mt-1 text-2xl font-bold" style={{ color: "var(--sell)" }}>ABHI TRADE NAHI</div>
           {d && (
-            <div className="font-display mt-1 text-4xl font-bold" style={{ color: tierDirColor(data.tier, d) }}>
-              {dirWordFor("binary", d)} ({upDownOf(d)}) {d === "BUY" ? "↑" : "↓"} ?
+            <div className="mt-1 text-lg font-semibold text-[var(--dim)]">
+              Candle band honay par shayad {dirWordFor("binary", d)} ({upDownOf(d)}) {d === "BUY" ? "↑" : "↓"} bane — abhi ye final nahi hai
             </div>
           )}
           {data.tier && <div className="mt-2.5 flex justify-center"><TierBadge tier={data.tier} big /></div>}
@@ -2282,6 +2378,8 @@ function PreAlertCard({
             confirmation{Number.isFinite(confirmMs) ? ` · ${fmtClock(new Date(confirmMs).toISOString())}` : ""}
             {Number.isFinite(entryMs) ? ` · entry candle ${fmtClock(new Date(entryMs).toISOString())}` : ""} · expiry {expiryLabel(data.interval)}
           </p>
+          <EntryCandleLine entryMs={entryMs} intervalSec={data.intervalSec} now={now} />
+          <MtgLine mtg={data.mtg} />
           <p className="mt-3 rounded-xl border px-3 py-2.5 text-base font-bold" style={{ borderColor: "var(--wait)", color: "var(--wait)" }}>
             Confirm honay tak trade MAT lagao
           </p>
@@ -2489,6 +2587,8 @@ function BinaryConfirmed({
           </p>
         )}
 
+        <EntryCandleLine entryMs={entryMs} intervalSec={data.intervalSec} now={now} />
+        <MtgLine mtg={data.mtg} />
         {data.stale ? (
           <p className="mt-4 text-center text-sm font-semibold" style={{ color: "var(--wait)" }}>Market band hai — khulne par naya signal lo.</p>
         ) : Number.isFinite(entryMs) ? (
@@ -2511,6 +2611,9 @@ function BinaryConfirmed({
                 <div className="font-display text-3xl font-bold text-white">LAGAO — ABHI</div>
                 <p className="tnum mt-0.5 font-mono text-sm text-white/90">
                   candle {fmtClock(new Date(entryMs).toISOString())} · band honay mein {fmtCountdown(closeMs - now)}
+                </p>
+                <p className="mt-1 text-sm font-bold text-white">
+                  Quotex expiry is candle ke band honay tak rakho ({fmtClock(new Date(closeMs).toISOString())}) — poori {expiryLabel(data.interval)} dobara mat lagao.
                 </p>
                 {late && <p className="mt-1 text-sm font-bold text-white">⚠ Candle khatam honay wali hai — reh gayi to chhor do.</p>}
               </>
@@ -4267,6 +4370,12 @@ function SignalDetails({ data, mode }: { data: SignalData; mode: SignalMode }) {
                 </span>
               )}
             </div>
+            <p className="mt-1 text-sm text-[var(--dim)]">
+              Accuracy tracker (is pair/timeframe ke asal confirmed signals):{" "}
+              {data.logStats.winPct7d != null ? <>7 din <strong className="tnum font-mono">{data.logStats.winPct7d}%</strong> ({data.logStats.n7d}) · </> : null}
+              {data.logStats.winPct30d != null ? <>30 din <strong className="tnum font-mono">{data.logStats.winPct30d}%</strong> ({data.logStats.n30d}) · </> : null}
+              maujooda losing streak <strong className="tnum font-mono">{data.logStats.losingStreak}</strong>
+            </p>
             <ul className="mt-1 divide-y divide-[var(--border)]">
               {data.log.slice(0, 15).map((r) => (
                 <li key={r.id} className="flex flex-wrap items-center gap-x-3 py-2">
@@ -4286,7 +4395,7 @@ function SignalDetails({ data, mode }: { data: SignalData; mode: SignalMode }) {
 
         <p className="border-t border-[var(--border)] pt-3 text-xs leading-relaxed text-[var(--dim)]">
           Koi bot 100% accuracy nahi de sakta, aur yahan banaya hua confidence % bhi nahi dikhaya jata — jo Win%
-          dikhta hai wo asal backtest se aata hai. Data: forex Yahoo Finance se, crypto Coinbase se.
+          dikhta hai wo asal backtest se aata hai. Data: gold/silver live spot feed se, forex Yahoo Finance se, crypto Coinbase se, aur Coinbase band ho to Kraken se — source har signal par likha aata hai.
         </p>
       </div>
     </details>
@@ -5321,6 +5430,8 @@ export function App() {
               )}
             </section>
 
+            {!data && <TradingViewChart symbol={symbol} interval={interval} />}
+
             {active && !generating && !selectionChanged && !data && !demo && (
               <div className="gold-card mt-3 rounded-[var(--radius)] bg-[var(--surface)] p-6 text-center" role="alert">
                 <p className="font-display text-lg font-bold">Data load nahi hua</p>
@@ -5359,6 +5470,8 @@ export function App() {
                   <BinaryConfirmed data={data} now={nowTick} wasPreAlert={confirmForThis?.phase === "done"} was={wasPre} />
                 )}
 
+                <TradingViewChart symbol={data.symbol} interval={data.interval} hasOwnChart={Boolean(chartData)} />
+
                 {chartData && (
                   <section aria-label="Chart" className="gold-card mt-3 rounded-[var(--radius)] bg-[var(--surface)] p-3">
                     <h2 className="font-display px-1 text-base font-bold">
@@ -5368,6 +5481,9 @@ export function App() {
                         {planLevels.length > 0 ? " · entry, SL aur targets" : dataMode === "binary" && chartData.tier !== "kamzor" && (chartData.status === "confirmed" || chartData.status === "pre_alert") ? " · ★ trade wali candle" : ""}
                       </span>
                     </h2>
+                    <p className="px-1 pb-1 font-mono text-[11px] text-[var(--dim)]">
+                      {chartData.stale ? "PURANA DATA" : "LIVE"} · candles {chartData.source} se
+                    </p>
                     <Chart
                       candles={chartData.candles}
                       emaFast={chartData.emaFast}
