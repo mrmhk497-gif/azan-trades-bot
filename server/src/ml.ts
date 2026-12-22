@@ -104,11 +104,11 @@ export const TIERS: Record<BinaryInterval, {
     },
   },
   "5m": {
-    scope: "28 din ka out-of-sample test (21 Nov–18 Dec 2026)",
+    scope: "42 din ka walk-forward test (7 Nov–19 Dec 2026, 6 haftay) — darjay ke filters isi data par chune gaye thay, asal number is se kam ho sakta hai",
     stats: {
-      mazboot: { winPct: 58.31, n: 969 },
-      theek: { winPct: 54.15, n: 6464 },
-      kamzor: { winPct: 50.63, n: 96818 },
+      mazboot: { winPct: 60.89, n: 1460 },
+      theek: { winPct: 54.66, n: 3648 },
+      kamzor: { winPct: 50.63, n: 151807 },
     },
   },
   "10m": {
@@ -159,6 +159,11 @@ export type MlAssessment =
       stretch: number;
       /** Scan ki tartib: darja, phir score, phir stretch, phir ML yaqeen. */
       rank: number;
+      /** Rukawat wali haalat (kharab feed, rollover, untrained pair) mein
+       * direction phir bhi milti hai lekin KAMZOR, aur wajah yahan aati hai
+       * taake screen par saaf warning dikhe. Azan ki hidayat 22 Dec 2026:
+       * GENERATE par signal must, grade ke saath. */
+      warning: string | null;
     };
 
 const CRYPTO = ["BTC-USD", "ETH-USD", "SOL-USD"];
@@ -209,27 +214,23 @@ export function assessMl(args: {
   if (!last) return { status: "unavailable", reason: "Candle nahi mili." };
   const crypto = CRYPTO.includes(symbol);
 
+  // Rukawatein ab direction nahi rokti (Azan, 22 Dec 2026: GENERATE par
+  // signal must). In haalaton mein direction KAMZOR darjay par milti hai
+  // aur wajah warning mein saaf jaati hai — trade ka mashwara nahi.
+  let forceWarning: string | null = null;
   if (EXCLUDED[interval].includes(symbol)) {
-    return {
-      status: "excluded",
-      code: "data_unreliable",
-      reason:
-        symbol === "EUR/USD"
-          ? "EUR/USD par bot signal nahi deta — Yahoo isay 4 decimal par round karta hai, aur test mein model ne wahi rounding seekh li thi jo broker ki feed par hoti hi nahi. Us par number acha lagta tha, asal mein jhoot tha. Doosra pair chuno."
-          : "Is pair ki 1m feed asli 1m nahi hai (close-only ya har 2 minute wali), is liye model is par train hi nahi hua. 5m use karo, ya doosra pair chuno.",
-    };
+    forceWarning =
+      symbol === "EUR/USD"
+        ? "EUR/USD ki Yahoo feed 4 decimal par round hoti hai aur model is pair par train nahi hua — ye direction sab se kamzor darjay ki hai, is par trade mat lo. Doosra pair behtar hai."
+        : "Is pair ki 1m feed asli 1m nahi hai (close-only ya har 2 minute wali) aur model is par train nahi hua — ye direction sab se kamzor darjay ki hai, is par trade mat lo. 5m behtar hai.";
   }
   // Rollover, forex/metals/DXY par. Signal candle aur trade honay wali
   // candle dono dekho: 30m par 20:30 ka signal warna seedha 21:00 ki patli
   // candle trade karta, aur training mein wo candle thi hi nahi.
   const tradedAt = last.t + intervalSec * 1000;
   if (!crypto && (new Date(last.t).getUTCHours() >= 21 || new Date(tradedAt).getUTCHours() >= 21)) {
-    return {
-      status: "excluded",
-      code: "session_excluded",
-      reason:
-        "Ye rollover ka waqt hai (21:00–24:00 UTC, Pakistan mein raat 2 se subah 5) — New York band ho raha hai aur Asia patla khula hai. Test mein is waqt ke forex signals jhoote nikle thay, is liye model is session par signal nahi deta. Crypto 24/7 khula hai, ya subah ka intezar karo.",
-    };
+    forceWarning =
+      "Ye rollover ka waqt hai (21:00–24:00 UTC, Pakistan mein raat 2 se subah 5) — test mein is waqt ke forex signals jhoote nikle thay. Direction sirf maloomat ke liye hai, sab se kamzor darja, is par trade mat lo. Crypto 24/7 khula hai.";
   }
   if (candles.length < 200) {
     return {
@@ -296,6 +297,59 @@ export function assessMl(args: {
       if (interval !== "15m" && crypto && agreed) tier = "mazboot";
       else if (agreed || (crypto && kind !== "ml_only")) tier = "theek";
     }
+    // 22 Dec 2026 walk-forward filters (5m, 29 Sep-19 Dec, OOS folds):
+    // forex THEEK London/NY (07-17 UTC) sirf 50-51% jeeta (n=2,538),
+    // Asian 55.7% (n=1,324) — un hours mein darja KAMZOR kar do.
+    // MAZBOOT mein ADX>0.4 wala hissa 54.3% tha (n=525), ADX<=0.4 wala
+    // 60.7% (n=875) — tez trend mein darja THEEK kar do. Dono tabdeeli
+    // darja neeche karti hain, is liye screen ka Win% ab bhi ehtiyaat hai.
+    if (interval === "5m" && !crypto && tier === "theek") {
+      const hourUtc = new Date(last.t).getUTCHours();
+      if (hourUtc >= 7 && hourUtc < 17) tier = "kamzor";
+    }
+    if (interval === "5m" && tier !== "kamzor") {
+      const adxIdx = f.names.indexOf("adx");
+      const adxVal = adxIdx >= 0 ? f.values[adxIdx] : null;
+      if (adxVal != null && Number.isFinite(adxVal) && adxVal > 0.4)
+        tier = tier === "mazboot" ? "theek" : "kamzor";
+    }
+
+    // 22 Dec 2026 combo (5m, 6 OOS folds, har fold positive): price EMA20 se
+    // 2xATR se zyada door direction ke khilaf (Keltner-outside fade) AUR
+    // return autocorrelation50 < -0.1 (mean-reverting regime) ho to THEEK
+    // setup 61.2% jeeta (n=585) — MAZBOOT darja banta hai. Grade sim:
+    // MAZBOOT 60.89% (n=1460), THEEK 54.66% (n=3648). Discovery aur test ek
+    // hi data hai, is liye scope line mein ehtiyaat likhi hai.
+    if (interval === "5m" && tier === "theek" && !forceWarning) {
+      const cs = candles;
+      let ema20 = cs[0]?.c ?? 0;
+      const k = 2 / 21;
+      for (const c of cs) ema20 = c.c * k + ema20 * (1 - k);
+      // Wilder ATR14
+      let atr = 0;
+      const trs: number[] = [];
+      for (let i = 0; i < cs.length; i++) {
+        const c = cs[i]!; const pc = i > 0 ? cs[i - 1]!.c : c.c;
+        trs.push(Math.max(c.h - c.l, Math.abs(c.h - pc), Math.abs(c.l - pc)));
+      }
+      atr = trs.slice(0, 14).reduce((a, b) => a + b, 0) / 14;
+      for (let i = 14; i < trs.length; i++) atr = (atr * 13 + trs[i]!) / 14;
+      const kcPos = atr > 0 ? (last.c - ema20) / (2 * atr) : 0;
+      // Return autocorrelation, aakhri 50 log returns vs un se pehle walay
+      const rets: number[] = [];
+      for (let i = 1; i < cs.length; i++) rets.push(Math.log(cs[i]!.c / cs[i - 1]!.c));
+      const win = rets.slice(-51);
+      let autocorr = 0;
+      if (win.length === 51) {
+        const x = win.slice(1), y = win.slice(0, 50);
+        const mx = x.reduce((a, b) => a + b, 0) / 50, my = y.reduce((a, b) => a + b, 0) / 50;
+        let num = 0, dx = 0, dy = 0;
+        for (let i = 0; i < 50; i++) { num += (x[i]! - mx) * (y[i]! - my); dx += (x[i]! - mx) ** 2; dy += (y[i]! - my) ** 2; }
+        autocorr = dx > 0 && dy > 0 ? num / Math.sqrt(dx * dy) : 0;
+      }
+      if (-dir * kcPos > 1 && autocorr < -0.1) tier = "mazboot";
+    }
+    if (forceWarning) tier = "kamzor";
     const stats = TIERS[interval].stats[tier];
     if (!stats) return { status: "unavailable", reason: "Is timeframe par ye darja naapa hi nahi gaya — signal roka gaya hai." };
 
@@ -318,6 +372,7 @@ export function assessMl(args: {
       dirScore,
       stretch: points.score,
       rank: TIER_VALUE[tier] + sub / 10,
+      warning: forceWarning,
     };
   } catch {
     // Fail closed. Rule par gir jana chup chaap wo configuration chala deta
