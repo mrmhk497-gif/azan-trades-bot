@@ -35,7 +35,7 @@
 
 import { z } from "zod";
 import { getDb } from "./db";
-import { assessMl, BINARY_INTERVALS, type BinaryInterval, type MlAssessment, type Tier } from "./ml";
+import { assessMl, BINARY_INTERVALS, TIERS, type BinaryInterval, type MlAssessment, type Tier } from "./ml";
 import {
   fetchOtcCandles, otcFeedConfigured, OTC_PAIRS, OTC_TIMEFRAMES,
   type OtcTimeframe,
@@ -1221,6 +1221,8 @@ type BinaryDecision = {
   rank: number | null;
   /** DXY: maloomat wali row, ranking se bahar (Quotex par trade nahi hota). */
   infoOnly: boolean;
+  /** MTG chance sirf jahan backtest mein breakeven se upar naapa gaya. */
+  mtg: { winPct: number; n: number } | null;
   strength: "kamzor" | "medium" | "mazboot" | null;
   score: number; // exhaustion score, display only — the gate may be mean-reversion
   // Always null on the wire. The model's raw ranking score is not a win
@@ -1275,6 +1277,8 @@ function decideBinary(args: {
   exhaustion: Exhaustion;
   newsBlock: string | null; // Urdu reason when a high-impact event is in the window
   newsWarning: string | null;
+  /** Delayed feed (gold/silver): direction KAMZOR + ye warning. */
+  feedWarning?: string | null;
   model?: MlAssessment;
 }): BinaryDecision {
   const { exhaustion: ex, model } = args;
@@ -1324,17 +1328,39 @@ function decideBinary(args: {
     setupKind: null as BinaryDecision["setupKind"],
     rank: null as number | null,
     infoOnly: args.symbol === "DXY",
+    mtg: null as { winPct: number; n: number } | null,
   };
   const blocked = (reasonCode: NoTradeCode, reason: string): BinaryDecision => ({
     ...base, kind: "NO_TRADE", direction: null, strength: null, reasonCode, reason,
   });
 
+  // Azan ki hidayat 22 Dec 2026: GENERATE par signal MUST, grade ke saath.
+  // Rukawatein (kharab 1m feed, news blackout, rollover, untrained pair)
+  // ab direction nahi rokti — darja KAMZOR ho jata hai aur wajah warning
+  // mein saaf aati hai ke is par trade mat lo. Sirf market band ya data
+  // bilkul na ho to jawab khaali jata hai, aur wo binaryStateFor mein hai.
+  const forceKamzor: string[] = [];
   if (args.interval === "1m" && BAD_1M_PAIRS.includes(args.symbol))
-    return blocked("data_unreliable",
-      "Is pair ki 1m feed asli 1m nahi hai (Yahoo har 2 minute par ya wahi purani price deta hai) — is par 1m signal dena jhoot hoga. 5m use karo.");
-  if (args.newsBlock) return blocked("news_blackout", args.newsBlock);
-  if (model?.status === "excluded") return blocked(model.code, model.reason);
-  if (model?.status === "unavailable") return blocked("data_unreliable", model.reason);
+    forceKamzor.push("Is pair ki 1m feed asli 1m nahi hai (Yahoo har 2 minute par ya wahi purani price deta hai) — ye direction sab se kamzor darjay ki hai, is par trade mat lo. 5m behtar hai.");
+  if (args.newsBlock)
+    forceKamzor.push(`${args.newsBlock} News ke waqt direction sirf maloomat hai, sab se kamzor darja — is candle par trade mat lo.`);
+  if (assessed?.warning) forceKamzor.push(assessed.warning);
+  if (args.feedWarning) forceKamzor.push(args.feedWarning);
+  if (model?.status === "unavailable") {
+    // Model jawab na de tab bhi direction milegi: exhaustion ka rukh, warna
+    // HTF ki aksariyat, warna aakhri candle ka rukh. Darja KAMZOR, wajah saaf.
+    const dir: "BUY" | "SELL" = ex.direction
+      ?? (htf.filter((h) => h.dir === 1).length > htf.filter((h) => h.dir === -1).length ? "BUY" : "SELL");
+    const want: -1 | 1 = dir === "BUY" ? 1 : -1;
+    return {
+      ...base, kind: "SIGNAL", direction: dir, tier: "kamzor",
+      tierStats: TIERS[args.interval as BinaryInterval].stats.kamzor ? { ...TIERS[args.interval as BinaryInterval].stats.kamzor!, scope: TIERS[args.interval as BinaryInterval].scope } : null, setupKind: null, rank: 1,
+      strength: "kamzor", reasonCode: null, reason: null,
+      warnings: [...warnings, ...forceKamzor,
+        `Model is waqt jawab nahi de raha (${model.reason}) — ye direction sirf candle ke rukh se hai, sab se kamzor darja, is par trade mat lo.`],
+      htfAgree: htf.filter((h) => h.dir === want).length,
+    };
+  }
 
   if (!assessed) {
     // Rule akela, sirf backtest fixtures ke liye. Darja yahan nahi banta.
@@ -1351,14 +1377,24 @@ function decideBinary(args: {
   }
 
   const want: -1 | 1 = assessed.direction === "BUY" ? 1 : -1;
+  const tier = forceKamzor.length ? ("kamzor" as const) : assessed.tier;
+  // MTG naap (22 Dec 2026, 6 OOS folds): sirf 5m crypto MAZBOOT/THEEK par
+  // pehli haar ke baad agli candle same direction breakeven (54.1%) se upar
+  // jeeti — MAZBOOT 57.4% (n=343 haar), THEEK 56.5% (n=1,853). Forex 53.0%,
+  // KAMZOR 50.6%, baqi timeframes breakeven se neeche — wahan MTG nahi.
+  const mtg = args.interval === "5m" && ["BTC-USD", "ETH-USD", "SOL-USD"].includes(args.symbol)
+    ? tier === "mazboot" ? { winPct: 57.4, n: 343 }
+      : tier === "theek" ? { winPct: 56.5, n: 1853 } : null
+    : null;
   return {
-    ...base, kind: "SIGNAL", direction: assessed.direction,
-    tier: assessed.tier, tierStats: assessed.tierStats,
-    setupKind: assessed.kind, rank: assessed.rank,
+    ...base, mtg, kind: "SIGNAL", direction: assessed.direction,
+    tier, tierStats: forceKamzor.length ? (TIERS[args.interval as BinaryInterval].stats.kamzor ? { ...TIERS[args.interval as BinaryInterval].stats.kamzor!, scope: TIERS[args.interval as BinaryInterval].scope } : null) : assessed.tierStats,
+    setupKind: assessed.kind, rank: forceKamzor.length ? Math.min(assessed.rank, 1.09) : assessed.rank,
+    warnings: [...warnings, ...forceKamzor],
     // Purana field, darjay se hi banta hai taake koi purana client alag
     // baat na kahay. HTF maloomat hai, label nahi — us milay julay label
     // ko kisi test ne parkha hi nahi tha.
-    strength: assessed.tier === "theek" ? "medium" : assessed.tier,
+    strength: tier === "theek" ? "medium" : tier,
     reasonCode: null, reason: null,
     htfAgree: htf.filter((h) => h.dir === want).length,
   };
@@ -1548,8 +1584,75 @@ async function fetchCoinbasePage(symbol: CryptoId, granularity: number, endMs: n
 }
 
 // ---------------------------------------------------------------------------
+// Kraken fetch — crypto ka backup raasta
+//
+// 19 Dec 2026 ko Coinbase Exchange maintenance par gaya (HTTP 503) aur
+// crypto poori tarah band ho gaya, kyunke bot ke paas dusra raasta tha hi
+// nahi. Kraken ka public OHLC usi waqt chal raha tha. Coinbase phir bhi
+// pehla raasta hai, kyunke model aur backtest usi data par hue thay;
+// Kraken sirf tab aata hai jab Coinbase jawab na de, khaali de, ya purani
+// candles de. Screen par source wahi likha jata hai jahan se candles
+// asal mein aayen.
+//
+// Kraken ki hadd, 19 Dec 2026 ko asal requests se naapi hui: har jawab mein
+// zyada se zyada 721 candles, aur `since` purana rakhnay se bhi is se
+// peechay ki history nahi milti. Intervals native hain 1/5/15/30/60/240
+// minute, saaray epoch-aligned, to sirf 10m ko 5m se aggregate karna
+// parta hai (721 5m candles se 360 10m banti hain, model ko 200 chahiyein).
+// 30m aur 4H native lenay se 320 candles aaraam se aa jati hain, jabke
+// 1H se 4H bananay par sirf 180 banti theen.
+// ---------------------------------------------------------------------------
+
+const KRAKEN_PAIRS: Record<CryptoId, string> = {
+  "BTC-USD": "XBTUSD",
+  "ETH-USD": "ETHUSD",
+  "SOL-USD": "SOLUSD",
+};
+
+async function fetchKrakenCandles(symbol: CryptoId, intervalMin: number): Promise<Candle[]> {
+  const url = `https://api.kraken.com/0/public/OHLC?pair=${KRAKEN_PAIRS[symbol]}&interval=${intervalMin}`;
+  const res = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(8000) });
+  if (!res.ok) throw new Error(`Kraken se data nahi mila (HTTP ${res.status}).`);
+  const raw = (await res.json()) as {
+    error?: string[];
+    result?: Record<string, unknown>;
+  };
+  if (raw.error?.length) throw new Error(`Kraken ne mana kar diya: ${raw.error.join(", ")}.`);
+  // Result ki key Kraken ki apni spelling hai (XXBTZUSD, XETHZUSD, SOLUSD)
+  // aur us ke saath ek `last` bhi aata hai, to key andaazay se nahi lete.
+  const key = Object.keys(raw.result ?? {}).find((k) => k !== "last");
+  const rows = key ? raw.result?.[key] : null;
+  if (!Array.isArray(rows)) throw new Error("Kraken se ghalat data aaya.");
+  const candles: Candle[] = [];
+  for (const row of rows) {
+    if (!Array.isArray(row) || row.length < 7) continue;
+    // [time, open, high, low, close, vwap, volume, count] — qeematein string hain.
+    const t = Number(row[0]);
+    const [o, h, l, c] = [Number(row[1]), Number(row[2]), Number(row[3]), Number(row[4])];
+    const v = Number(row[6]);
+    if (![t, o, h, l, c, v].every(Number.isFinite)) continue;
+    candles.push({ t: t * 1000, o, h, l, c, v });
+  }
+  candles.sort((a, b) => a.t - b.t);
+  if (!candles.length) throw new Error("Kraken se candles nahi aayen.");
+  return candles;
+}
+
+/** Aakhri candle itni purani hai ke usay live kehna jhoot hoga. */
+function candlesTooOld(candles: Candle[], intervalSec: number): boolean {
+  const last = candles[candles.length - 1];
+  if (!last) return true;
+  // Chalti candle maujood honi chahiye. Ek candle ki der boundary par aam
+  // hai, do se zyada ka matlab hai feed ruk gayi hai.
+  return Date.now() - last.t > intervalSec * 1000 * 2;
+}
+
+// ---------------------------------------------------------------------------
 // Yahoo Finance fetch (live forex candles)
 // ---------------------------------------------------------------------------
+
+/** Har ticker ke aakhri tick ki umar (second), fetch ke waqt naapi gayi. */
+const yahooTickAgeSec = new Map<string, number>();
 
 async function fetchYahooCandles(ticker: string, interval: string, intervalSec: number,
   opts: { range?: string; keep?: number } = {}): Promise<Candle[]> {
@@ -1564,11 +1667,18 @@ async function fetchYahooCandles(ticker: string, interval: string, intervalSec: 
     chart?: {
       result?: Array<{
         timestamp?: number[];
+        meta?: { regularMarketTime?: number };
         indicators?: { quote?: Array<{ open?: (number | null)[]; high?: (number | null)[]; low?: (number | null)[]; close?: (number | null)[]; volume?: (number | null)[] }> };
       }> | null;
     };
   };
   const result = raw.chart?.result?.[0];
+  // Tick ki asal umar. Gold/silver/DXY ki Yahoo feed 10 minute delayed hai
+  // (22 Dec 2026 live naapa gaya) — candle ka open time fresh lagta hai
+  // lekin price purani hoti hai. Staleness isi se naapi jayegi.
+  const tickSec = result?.meta?.regularMarketTime;
+  if (typeof tickSec === "number" && Number.isFinite(tickSec))
+    yahooTickAgeSec.set(ticker, Math.max(0, Math.round(Date.now() / 1000 - tickSec)));
   const ts = result?.timestamp ?? [];
   const quote = result?.indicators?.quote?.[0];
   if (!quote || ts.length === 0) throw new Error("Yahoo Finance se candles nahi aayen. Dobara try karo.");
@@ -1585,7 +1695,19 @@ async function fetchYahooCandles(ticker: string, interval: string, intervalSec: 
     if (tsec == null || o == null || h == null || l == null || c == null) continue;
     if (![o, h, l, c].every((n) => Number.isFinite(n))) continue;
     const t = Math.floor(tsec / intervalSec) * intervalSec * 1000;
-    byTime.set(t, { t, o, h, l, c, v: quote.volume?.[i] ?? 0 });
+    const existing = byTime.get(t);
+    if (existing && h === l) {
+      // Yahoo bucket candle ke baad ek degenerate tick bar bhejta hai
+      // (o=h=l=c=tick, timestamp boundary par nahi). Pehle ye floor ho kar
+      // asal bucket candle ko overwrite kar deta tha — open/high/low zaya,
+      // provisional hisaab banayi hui candle par. Ab tick sirf close ko
+      // update karta hai aur range ko barha sakta hai, ghata nahi sakta.
+      existing.c = c;
+      existing.h = Math.max(existing.h, c);
+      existing.l = Math.min(existing.l, c);
+    } else if (!existing || h !== l) {
+      byTime.set(t, { t, o, h, l, c, v: quote.volume?.[i] ?? 0 });
+    }
   }
   const sorted = [...byTime.values()].sort((a, b) => a.t - b.t);
   // Yahoo's 1m FX feed is close-only: open/high/low all equal the close
@@ -1605,6 +1727,110 @@ async function fetchYahooCandles(ticker: string, interval: string, intervalSec: 
   // backtest copy. Aggregated timeframes ask for more source candles, since
   // 320 five-minute bars only make 160 ten-minute ones and the model wants 200.
   return sorted.slice(-(opts.keep ?? 320));
+}
+
+
+// ---------------------------------------------------------------------------
+// Gold/Silver fresh spot feed (22 Dec 2026 live naapa gaya)
+// Yahoo GC=F/SI=F 10 minute delayed + futures basis ~$21 oopar tha — signal
+// ghalat honay ki sab se bari wajah. Ab chain:
+//   1) biquote.io asal XAUUSD/XAGUSD spot candles (tick age 0-3s), Swissquote
+//      bank feed se cross-check (farq gold $3 / silver $0.05 se zyada ho to
+//      biquote par bharosa nahi).
+//   2) OKX XAU/XAG perpetual candles, spot basis ghata kar (premium gold
+//      ~+$6-7, silver ~+$0.08; direction wahi, level asal spot par).
+//   3) Yahoo delayed — sirf aakhri raasta, KAMZOR + warning ke saath.
+// ---------------------------------------------------------------------------
+
+/** Metal feed ke aakhri tick ki umar (second), symbol ke hisaab se. */
+const metalTickAgeSec = new Map<string, number>();
+
+async function fetchSwissquoteMid(symbol: "XAU/USD" | "XAG/USD"): Promise<number | null> {
+  try {
+    const pair = symbol === "XAU/USD" ? "XAU/USD" : "XAG/USD";
+    const res = await fetch(`https://forex-data-feed.swissquote.com/public-quotes/bboquotes/instrument/${pair}`, {
+      headers: { accept: "application/json" }, signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return null;
+    const raw = (await res.json()) as Array<{ spreadProfilePrices?: Array<{ bid?: number; ask?: number }> }>;
+    const q = raw[0]?.spreadProfilePrices?.[0];
+    if (q?.bid == null || q?.ask == null) return null;
+    return (q.bid + q.ask) / 2;
+  } catch { return null; }
+}
+
+async function fetchBiquoteCandles(symbol: "XAU/USD" | "XAG/USD", interval: string, limit: number): Promise<Candle[]> {
+  const code = symbol === "XAU/USD" ? "XAUUSD" : "XAGUSD";
+  const [ohlcRes, latestRes, swissMid] = await Promise.all([
+    fetch(`https://biquote.io/api/${code}/ohlc?interval=${interval}&limit=${limit}`, {
+      headers: { accept: "application/json" }, signal: AbortSignal.timeout(8000),
+    }),
+    fetch(`https://biquote.io/api/latest?symbols=${code}`, {
+      headers: { accept: "application/json" }, signal: AbortSignal.timeout(6000),
+    }).catch(() => null),
+    fetchSwissquoteMid(symbol),
+  ]);
+  if (!ohlcRes.ok) throw new Error(`biquote HTTP ${ohlcRes.status}`);
+  const raw = (await ohlcRes.json()) as { bars?: Array<{ openTime: string; open: number; high: number; low: number; close: number; tickVolume?: number }> };
+  const bars = raw.bars ?? [];
+  if (bars.length < 50) throw new Error("biquote candles kam hain");
+  // Validation: stale/age aur Swissquote se farq.
+  let age = 0; let mid: number | null = null;
+  if (latestRes?.ok) {
+    const latest = (await latestRes.json()) as Record<string, { mid?: number; stale?: boolean; quoteAgeSeconds?: number }>;
+    const q = latest[code];
+    if (q) {
+      age = q.quoteAgeSeconds ?? 0;
+      mid = q.mid ?? null;
+      if (q.stale || age > 10) throw new Error("biquote feed stale hai");
+    }
+  }
+  if (mid != null && swissMid != null) {
+    const tol = symbol === "XAU/USD" ? 3 : 0.05;
+    if (Math.abs(mid - swissMid) > tol) throw new Error("biquote price Swissquote se nahi milti");
+  }
+  metalTickAgeSec.set(symbol, age);
+  return bars
+    .map((b) => ({ t: Date.parse(b.openTime), o: b.open, h: b.high, l: b.low, c: b.close, v: b.tickVolume ?? 0 }))
+    .filter((c) => Number.isFinite(c.t) && [c.o, c.h, c.l, c.c].every(Number.isFinite))
+    .sort((a, b) => a.t - b.t)
+    .slice(-limit);
+}
+
+
+
+/** OKX purani candles (history endpoint, 2 pages) — biquote sirf ~300 bars
+ * deta hai, 10m/30m aggregation ke liye history chahiye hoti hai. */
+async function fetchOkxMetalHistory(symbol: "XAU/USD" | "XAG/USD", bar: string, want: number): Promise<Candle[]> {
+  const inst = symbol === "XAU/USD" ? "XAU-USDT-SWAP" : "XAG-USDT-SWAP";
+  const [tickRes, swissMid] = await Promise.all([
+    fetch(`https://www.okx.com/api/v5/market/ticker?instId=${inst}`, {
+      headers: { accept: "application/json" }, signal: AbortSignal.timeout(6000),
+    }).catch(() => null),
+    fetchSwissquoteMid(symbol),
+  ]);
+  let shift = 0;
+  if (tickRes?.ok && swissMid != null) {
+    const tick = (await tickRes.json()) as { data?: Array<{ last?: string }> };
+    const last = Number(tick.data?.[0]?.last);
+    if (Number.isFinite(last)) shift = last - swissMid;
+  }
+  const byTime = new Map<number, Candle>();
+  let after: number | null = null;
+  for (let page = 0; page < 3 && byTime.size < want; page++) {
+    const url = `https://www.okx.com/api/v5/market/history-candles?instId=${inst}&bar=${bar}&limit=300${after ? `&after=${after}` : ""}`;
+    const res = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(8000) });
+    if (!res.ok) break;
+    const raw = (await res.json()) as { data?: string[][] };
+    const rows = raw.data ?? [];
+    if (!rows.length) break;
+    for (const r of rows) {
+      const c = { t: Number(r[0]), o: Number(r[1]) - shift, h: Number(r[2]) - shift, l: Number(r[3]) - shift, c: Number(r[4]) - shift, v: Number(r[5]) || 0 };
+      if (Number.isFinite(c.t) && [c.o, c.h, c.l, c.c].every(Number.isFinite)) byTime.set(c.t, c);
+    }
+    after = Math.min(...rows.map((r) => Number(r[0])));
+  }
+  return [...byTime.values()].sort((a, b) => a.t - b.t);
 }
 
 // ---------------------------------------------------------------------------
@@ -1765,6 +1991,9 @@ function forexPlanFromCandles(args: {
   if (!last || closedCount < 60) return noTrade("structure_unclear", "Is timeframe par candles kam hain — plan nahi ban sakta.");
   if (nowMs - last.t > intervalSec * 1000 * 3)
     return noTrade("market_closed", "Market band hai (aakhri candle purani hai) — band market par plan banana andaza hai, signal nahi.");
+  const tickAge = metalTickAgeSec.get(symbol) ?? (isForex(symbol) ? (yahooTickAgeSec.get(FOREX_TICKERS[symbol]) ?? null) : null);
+  if (tickAge != null && tickAge > 180)
+    return noTrade("data_unreliable", `Is pair ki free feed ${Math.round(tickAge / 60)} minute delayed hai — entry/SL/TP purani price par banein ge, is liye plan nahi diya ja raha. Gold/silver ki Yahoo feed hamesha aisi rehti hai; BTC ya forex pair dekho.`);
   if (args.newsBlock) return noTrade("news_blackout", args.newsBlock);
 
   const closed = candles.slice(0, closedCount);
@@ -1936,6 +2165,7 @@ type BinaryState = {
   setupKind: "candidate" | "near" | "ml_only" | null;
   rank: number | null;
   infoOnly: boolean;
+  mtg: { winPct: number; n: number } | null;
   strength: "kamzor" | "medium" | "mazboot" | null;
   score: number;
   probability: number | null;
@@ -1964,7 +2194,7 @@ function decisionToState(d: BinaryDecision, extra: Partial<BinaryState>): Binary
   return {
     state: "NO_TRADE", direction: d.direction, strength: d.strength, score: d.score,
     tier: d.tier, tierStats: d.tierStats, setupKind: d.setupKind, rank: d.rank,
-    infoOnly: d.infoOnly,
+    infoOnly: d.infoOnly, mtg: d.mtg,
     probability: d.probability, decisionSource: d.decisionSource,
     reasonCode: d.reasonCode, reason: d.reason, warnings: d.warnings,
     checks: d.checks, htfAgree: d.htfAgree, htfTotal: d.htfTotal,
@@ -2046,16 +2276,22 @@ const PAIR_CURRENCIES: Record<string, string[]> = {
   "AUD/JPY": ["AUD", "JPY"], "CHF/JPY": ["CHF", "JPY"], "GBP/AUD": ["GBP", "AUD"],
 };
 
+// Azan ki hidayat 22 Dec 2026: Gold aur BTC har news event par dikhein,
+// sirf USD par nahi. USD news par in ka asar seedha hai (dollar mazboot =
+// gold/BTC neeche); baqi currencies par asar ghair-seedha hai (USD aur
+// risk mood ke zariye), aur newsPairSignals wahan bias sirf drift/trend
+// par rakhta hai, forecast par nahi — scenario mein ye saaf likha jata hai.
+const NEWS_IMPACT_ASSETS: SymbolId[] = ["XAU/USD", "BTC-USD"];
 const MAIN_NEWS_PAIRS: Record<string, SymbolId[]> = {
-  USD: ["XAU/USD", "EUR/USD", "GBP/USD", "USD/JPY"],
-  EUR: ["EUR/USD", "EUR/JPY", "EUR/GBP"],
-  GBP: ["GBP/USD", "GBP/JPY", "EUR/GBP"],
-  JPY: ["USD/JPY", "GBP/JPY", "EUR/JPY"],
-  CAD: ["USD/CAD", "CAD/JPY"],
-  AUD: ["AUD/USD", "AUD/JPY", "GBP/AUD"],
-  NZD: ["NZD/USD"],
-  CHF: ["USD/CHF", "EUR/CHF", "CHF/JPY"],
-  CNY: [],
+  USD: ["XAU/USD", "BTC-USD", "EUR/USD", "GBP/USD", "USD/JPY"],
+  EUR: ["EUR/USD", "EUR/JPY", "EUR/GBP", "XAU/USD", "BTC-USD"],
+  GBP: ["GBP/USD", "GBP/JPY", "EUR/GBP", "XAU/USD", "BTC-USD"],
+  JPY: ["USD/JPY", "GBP/JPY", "EUR/JPY", "XAU/USD", "BTC-USD"],
+  CAD: ["USD/CAD", "CAD/JPY", "XAU/USD", "BTC-USD"],
+  AUD: ["AUD/USD", "AUD/JPY", "GBP/AUD", "XAU/USD", "BTC-USD"],
+  NZD: ["NZD/USD", "XAU/USD", "BTC-USD"],
+  CHF: ["USD/CHF", "EUR/CHF", "CHF/JPY", "XAU/USD", "BTC-USD"],
+  CNY: ["XAU/USD", "BTC-USD"],
 };
 
 type NewsEvent = {
@@ -2281,7 +2517,12 @@ async function newsPairSignals(
   provided?: { c1: Candle[]; c15: Candle[] }, // backtest fixture replay only
 ): Promise<NewsPairSignals> {
   const rule = eventRule(e.title);
-  const pairDir = pairDirForCurrency(symbol, e.currency) || 1;
+  const rawPairDir = pairDirForCurrency(symbol, e.currency);
+  // Gold/BTC par ghair-USD news ka asar seedha nahi hota. Wahan pairDir
+  // 0 hai: forecast se bias banana jhoot hoga, is liye bias sirf drift
+  // aur trend se banta hai aur confidence kamzor/medium se oopar nahi jata.
+  const indirect = rawPairDir === 0;
+  const pairDir = rawPairDir || 1;
   const [c1, c15] = provided ? [provided.c1, provided.c15] : await Promise.all([
     cachedCandles(cache, symbol, "1m").catch(() => [] as Candle[]),
     cachedCandles(cache, symbol, "15m").catch(() => [] as Candle[]),
@@ -2295,7 +2536,10 @@ async function newsPairSignals(
   // candle; a 15m ATR is roughly that spike. Labelled andaza, not a forecast.
   const expectedMovePips = atr15 ? Math.round(((e.impact === "high" ? 1.2 : 0.7) * atr15 / pip) * 10) / 10 : null;
 
-  const scenario = rule.known
+  const assetName = symbol === "XAU/USD" ? "Gold (XAU/USD)" : symbol === "BTC-USD" ? "BTC" : symbol;
+  const scenario = indirect
+    ? `${assetName} par ${e.currency} news ka asar seedha nahi hai — ye dollar aur risk mood ke zariye aata hai, is liye ye sirf bias hai, yaqeeni direction nahi. ${e.currency} mazboot hua to dollar par dabao se ${assetName} aksar UPAR jata hai, ${e.currency} kamzor hua to ulta — lekin ye talluq har dafa nahi chalta. Is liye yahan bias sirf price ki drift aur trend par hai, aur asli faisla agli candle par hoga.`
+    : rule.known
     ? `Agar actual forecast (${e.forecast || "—"}) se ${rule.inverted ? "KAM" : "ZYADA"} aaya to ${e.currency} mazboot, ${symbol} ${dirWord(pairDir)}; ulta aaya to ${symbol} ${dirWord(-pairDir)}. ${rule.note} Yaad rakho: forecast market pehle hi price mein daal chuki hai, move sirf surprise se aata hai.`
     : `${rule.note} Is liye pehle se direction ka waada nahi hai — news candle ka signal sirf trend aur drift par hai, aur asli faisla agli candle par hoga.`;
 
@@ -2305,7 +2549,7 @@ async function newsPairSignals(
   const reasons: string[] = [];
   let bias = 0;
   let score = 0;
-  if (rule.known && f != null && p != null && f !== p) {
+  if (!indirect && rule.known && f != null && p != null && f !== p) {
     const curUp = rule.inverted ? f < p : f > p;
     bias = pairDir * (curUp ? 1 : -1);
     score += 2;
@@ -2333,7 +2577,8 @@ async function newsPairSignals(
   }
   if (!bias) { bias = 1; reasons.push("Koi saaf bias nahi mila — ye direction sirf is liye dikhai gayi hai ke signal chhupaya na jaye. Is par paisa lagana sikka uchhalna hai."); }
   reasons.push("Pichli dafa isi event par kya hua tha, is ka bharosay wala data free feed mein nahi hai — bot wo andaza nahi lagata.");
-  const preConfidence: NewsConfidence = { level: "kamzor", score: Math.max(1, Math.min(4, score + 1)), reasons };
+  if (indirect) reasons.push(`${assetName} par ye ghair-seedha asar hai, is liye confidence jaan boojh kar kam rakhi gayi hai.`);
+  const preConfidence: NewsConfidence = { level: "kamzor", score: Math.max(1, Math.min(indirect ? 2 : 4, score + 1)), reasons };
   const news1mAt = Math.floor(e.timeMs / 60000) * 60000;
   const news5mAt = Math.floor(e.timeMs / 300000) * 300000;
   const preLeg = (entryMs: number, note: string): NewsBinaryLeg => ({
@@ -2375,7 +2620,7 @@ async function newsPairSignals(
     ? Math.min(first.h - Math.max(first.o, first.c), Math.min(first.o, first.c) - first.l) / range : 0;
   const firstDir = Math.sign(first.c - first.o);
   const sur = surpriseOf(e);
-  const surpriseDir = sur && sur.diff !== 0 && rule.known
+  const surpriseDir = !indirect && sur && sur.diff !== 0 && rule.known
     ? pairDir * ((rule.inverted ? sur.diff < 0 : sur.diff > 0) ? 1 : -1) : 0;
   const actualMissing = !e.actual;
 
@@ -2418,6 +2663,11 @@ async function newsPairSignals(
       ? "Actual abhi feed mein nahi aaya, is liye 5m pehli candle ki taraf hai. Actual aane par dobara check karo."
       : "Is event ka direction rule table mein nahi hai, is liye 5m candle par hai, number par nahi.");
   }
+  if (indirect) {
+    s1 = Math.min(s1, 4); s5 = Math.min(s5, 4);
+    r1.push(`${assetName} par asar ghair-seedha hai, is liye confidence medium se oopar nahi rakhi gayi.`);
+    r5.push(`${assetName} par asar ghair-seedha hai — ye bias hai, yaqeeni direction nahi.`);
+  }
   const level = (s: number): NewsConfidence["level"] => (s >= 6 ? "mazboot" : s >= 4 ? "medium" : "kamzor");
   const entryPrice = c1[c1.length - 1]?.c ?? first.c;
 
@@ -2427,7 +2677,9 @@ async function newsPairSignals(
     surprise: {
       actual: e.actual, forecast: e.forecast,
       size: actualMissing ? "actual abhi nahi aaya" : sur?.size ?? "chhota",
-      directionNote: surpriseDir
+      directionNote: indirect
+        ? `${assetName} par ${e.currency} surprise ka asar ghair-seedha hai, is liye direction sirf candle aur drift par hai — bias hai, yaqeen nahi.`
+        : surpriseDir
         ? `${e.currency} ${sur && (rule.inverted ? sur.diff < 0 : sur.diff > 0) ? "mazboot" : "kamzor"} hua, is liye ${symbol} par surprise ${dirWord(surpriseDir)} hai.`
         : "Surprise se direction nahi bani (actual nahi aaya, forecast nahi tha, ya event rule table mein nahi hai).",
     },
@@ -2483,6 +2735,7 @@ const binaryOut = z.object({
   setupKind: z.enum(["candidate", "near", "ml_only"]).nullable(),
   rank: z.number().nullable(),
   infoOnly: z.boolean(),
+  mtg: z.object({ winPct: z.number(), n: z.number() }).nullable(),
   strength: z.enum(["kamzor", "medium", "mazboot"]).nullable(),
   score: z.number(),
   probability: z.number().nullable(),
@@ -2621,6 +2874,11 @@ const getSignalResponse = z.object({
     losses: z.number(),
     pending: z.number(),
     winPct: z.number().nullable(),
+    winPct7d: z.number().nullable(),
+    n7d: z.number(),
+    winPct30d: z.number().nullable(),
+    n30d: z.number(),
+    losingStreak: z.number(),
   }),
 });
 
@@ -2693,11 +2951,23 @@ async function loadLog(symbol: string, interval: string) {
     .from(schema.signalLog)
     .where(and(eq(schema.signalLog.symbol, symbol), eq(schema.signalLog.interval, interval)))
     .orderBy(desc(schema.signalLog.candleTime))
-    .limit(30);
+    .limit(500);
   const decided = rows.filter((r) => r.outcome !== "pending");
   const wins = decided.filter((r) => r.outcome === "win").length;
+  // Accuracy tracker: 7/30 din aur maujooda losing streak (pair+timeframe).
+  const now = Date.now();
+  const windowStats = (days: number) => {
+    const inWin = decided.filter((r) => now - r.candleTime <= days * 86_400_000);
+    return {
+      winPct: inWin.length ? Math.round((inWin.filter((r) => r.outcome === "win").length / inWin.length) * 1000) / 10 : null,
+      n: inWin.length,
+    };
+  };
+  const w7 = windowStats(7), w30 = windowStats(30);
+  let losingStreak = 0;
+  for (const r of decided) { if (r.outcome === "loss") losingStreak++; else break; }
   return {
-    log: rows.map((r) => ({
+    log: rows.slice(0, 30).map((r) => ({
       id: r.id,
       candleTime: new Date(r.candleTime).toISOString(),
       direction: r.direction,
@@ -2711,6 +2981,9 @@ async function loadLog(symbol: string, interval: string) {
       losses: decided.length - wins,
       pending: rows.length - decided.length,
       winPct: decided.length > 0 ? Math.round((wins / decided.length) * 1000) / 10 : null,
+      winPct7d: w7.winPct, n7d: w7.n,
+      winPct30d: w30.winPct, n30d: w30.n,
+      losingStreak,
     },
   };
 }
@@ -2724,8 +2997,8 @@ async function loadLog(symbol: string, interval: string) {
 // ---------------------------------------------------------------------------
 
 function sourceLabel(symbol: SymbolId): string {
-  if (symbol === "XAU/USD") return "Yahoo Finance · Gold (GC=F)";
-  if (symbol === "XAG/USD") return "Yahoo Finance · Silver (SI=F)";
+  if (symbol === "XAU/USD") return "Live XAUUSD spot";
+  if (symbol === "XAG/USD") return "Live XAGUSD spot";
   if (symbol === "DXY") return "Yahoo Finance · DXY (DX-Y.NYB)";
   return isForex(symbol) ? "Yahoo Finance" : "Coinbase";
 }
@@ -2744,9 +3017,55 @@ function sourceLabel(symbol: SymbolId): string {
  * indicators both need; a 5-day range at 30m would have given about 170.
  */
 async function fetchCandlesFor(symbol: SymbolId, interval: Timeframe | "60m"): Promise<Candle[]> {
+  return (await fetchCandlesWithSource(symbol, interval)).candles;
+}
+
+/**
+ * Wahi candles, lekin is dafa ye bhi saath hai ke wo aayen kahan se.
+ * Crypto par source hamesha Coinbase nahi hota, aur screen par ghalat
+ * naam likhna member se jhoot hai.
+ */
+async function fetchCandlesWithSource(
+  symbol: SymbolId, interval: Timeframe | "60m",
+): Promise<{ candles: Candle[]; source: string }> {
   const tf: Timeframe = interval === "60m" ? "1h" : interval;
   const sec = TIMEFRAME_SEC[tf];
   if (isForex(symbol)) {
+    if (symbol === "XAU/USD" || symbol === "XAG/USD") {
+      // Fresh spot chain: biquote -> OKX (basis-adjusted) -> Yahoo delayed.
+      const subPlan: Record<Timeframe, { iv: string; okx: string; sub: number; limit: number }> = {
+        "1m": { iv: "1m", okx: "1m", sub: 60, limit: 320 },
+        "5m": { iv: "5m", okx: "5m", sub: 300, limit: 320 },
+        "10m": { iv: "5m", okx: "5m", sub: 300, limit: 700 },
+        "15m": { iv: "15m", okx: "15m", sub: 900, limit: 320 },
+        "30m": { iv: "15m", okx: "15m", sub: 900, limit: 700 },
+        "1h": { iv: "1h", okx: "1H", sub: 3600, limit: 320 },
+        "4h": { iv: "4h", okx: "4H", sub: 14400, limit: 320 },
+      };
+      const mp = subPlan[tf];
+      const finish = (src: Candle[], source: string) => ({
+        candles: (mp.sub === sec ? src : (aggregateCandles(src, mp.sub * 1000, sec * 1000) as Candle[])).slice(-320),
+        source,
+      });
+      // biquote (taaza spot) + OKX history (purani, basis-adjusted) merge:
+      // biquote ~300 bars cap hai, 10m/30m ko zyada history chahiye.
+      const [bq, okx] = await Promise.all([
+        fetchBiquoteCandles(symbol, mp.iv, mp.limit).catch(() => null),
+        fetchOkxMetalHistory(symbol, mp.okx, mp.limit).catch(() => [] as Candle[]),
+      ]);
+      if (bq && bq.length >= 50 && !candlesTooOld(bq, mp.sub)) {
+        const byTime = new Map<number, Candle>();
+        for (const c of okx) byTime.set(c.t, c);
+        for (const c of bq) byTime.set(c.t, c); // spot candle jeet-ti hai
+        const merged = [...byTime.values()].sort((a, b) => a.t - b.t).slice(-mp.limit);
+        return finish(merged, sourceLabel(symbol));
+      }
+      if (okx.length >= 100 && !candlesTooOld(okx, mp.sub)) {
+        metalTickAgeSec.set(symbol, 0);
+        return finish(okx.slice(-mp.limit), symbol === "XAU/USD" ? "Live gold · exchange feed, spot-adjusted" : "Live silver · exchange feed, spot-adjusted");
+      }
+      metalTickAgeSec.delete(symbol);
+    }
     const ticker = FOREX_TICKERS[symbol];
     const plan: Record<Timeframe, { iv: string; sub: number; range: string; keep: number }> = {
       "1m": { iv: "1m", sub: 60, range: "2d", keep: 320 },
@@ -2759,7 +3078,10 @@ async function fetchCandlesFor(symbol: SymbolId, interval: Timeframe | "60m"): P
     };
     const q = plan[tf];
     const src = await fetchYahooCandles(ticker, q.iv, q.sub, { range: q.range, keep: q.keep });
-    return q.sub === sec ? src : (aggregateCandles(src, q.sub * 1000, sec * 1000) as Candle[]).slice(-320);
+    const candles = q.sub === sec ? src : (aggregateCandles(src, q.sub * 1000, sec * 1000) as Candle[]).slice(-320);
+    const yahooLabel = symbol === "XAU/USD" ? "Yahoo Finance · Gold (GC=F, delayed)"
+      : symbol === "XAG/USD" ? "Yahoo Finance · Silver (SI=F, delayed)" : sourceLabel(symbol);
+    return { candles, source: yahooLabel };
   }
   const plan: Record<Timeframe, { sub: number; wanted: number }> = {
     "1m": { sub: 60, wanted: 320 }, "5m": { sub: 300, wanted: 320 },
@@ -2768,8 +3090,35 @@ async function fetchCandlesFor(symbol: SymbolId, interval: Timeframe | "60m"): P
     "4h": { sub: 3600, wanted: 1320 },
   };
   const q = plan[tf];
-  const src = await fetchCandles(symbol as CryptoId, q.sub, q.wanted);
-  return q.sub === sec ? src : (aggregateCandles(src, q.sub * 1000, sec * 1000) as Candle[]).slice(-320);
+  let coinbaseError = "Coinbase se data nahi aaya.";
+  try {
+    const src = await fetchCandles(symbol as CryptoId, q.sub, q.wanted);
+    const candles = q.sub === sec ? src : (aggregateCandles(src, q.sub * 1000, sec * 1000) as Candle[]).slice(-320);
+    if (candles.length && !candlesTooOld(candles, sec)) return { candles, source: "Coinbase" };
+    coinbaseError = candles.length
+      ? "Coinbase purani candles de raha hai."
+      : "Coinbase se khaali data aaya.";
+  } catch (e) {
+    coinbaseError = e instanceof Error ? e.message : coinbaseError;
+  }
+  // Coinbase band hai, to backup. Kraken par 30m aur 4H native hain, is
+  // liye yahan sirf 10m aggregate hota hai.
+  const krakenPlan: Record<Timeframe, { minutes: number; sub: number }> = {
+    "1m": { minutes: 1, sub: 60 }, "5m": { minutes: 5, sub: 300 },
+    "10m": { minutes: 5, sub: 300 }, "15m": { minutes: 15, sub: 900 },
+    "30m": { minutes: 30, sub: 1800 }, "1h": { minutes: 60, sub: 3600 },
+    "4h": { minutes: 240, sub: 14400 },
+  };
+  const k = krakenPlan[tf];
+  try {
+    const src = await fetchKrakenCandles(symbol as CryptoId, k.minutes);
+    const candles = (k.sub === sec ? src : (aggregateCandles(src, k.sub * 1000, sec * 1000) as Candle[])).slice(-320);
+    if (!candles.length) throw new Error("Kraken se khaali data aaya.");
+    return { candles, source: "Kraken · backup (Coinbase band hai)" };
+  } catch (e) {
+    const krakenError = e instanceof Error ? e.message : "Kraken se data nahi aaya.";
+    throw new Error(`Crypto ke dono data raastay band hain. ${coinbaseError} ${krakenError} Thori dair baad dobara try karo.`);
+  }
 }
 
 type PairAnalysis = {
@@ -2779,6 +3128,12 @@ type PairAnalysis = {
   signalCandle: Candle;
   forming: Candle | undefined;
   stale: boolean;
+  /** Feed delayed hai lekin market khuli hai: signal KAMZOR + warning. */
+  delayedFeed: boolean;
+  /** Aakhri candle purani hai: market band, signal nahi. */
+  marketClosed: boolean;
+  /** Yahoo tick ki umar second mein; gold/silver/DXY 10 minute delayed hain. */
+  tickAgeSec: number | null;
   forex: boolean;
   source: string;
   htfs: HtfSeries[];
@@ -2820,8 +3175,8 @@ async function fetchPairAnalysis(symbol: SymbolId, interval: BinaryInterval): Pr
   // wo maloomat hai, darja us se nahi banta, aur 4H crypto par Coinbase ki
   // kai requests lagti hain to ek HTF ki nakami poora jawab nahi girani
   // chahiye.
-  const [candles, calendar, dxyCandles, ...htfCandles] = await Promise.all([
-    fetchCandlesFor(symbol, interval), fetchCalendar(),
+  const [main, calendar, dxyCandles, ...htfCandles] = await Promise.all([
+    fetchCandlesWithSource(symbol, interval), fetchCalendar(),
     interval === "5m" ? fetchDxy5m() : Promise.resolve(null),
     ...htfSpec.map((spec) => fetchCandlesFor(symbol, spec.interval).catch(() => [] as Candle[])),
   ]);
@@ -2829,10 +3184,12 @@ async function fetchPairAnalysis(symbol: SymbolId, interval: BinaryInterval): Pr
   // Fetching across a candle boundary leaves the last candle closed and no
   // forming one in the payload. One refetch fixes it; without this the bot
   // would say "market band hai" for a few seconds every minute.
-  let live = candles;
+  let live = main.candles;
+  let source = main.source;
   const lastT = live[live.length - 1]?.t ?? 0;
   if (lastT + intervalSec * 1000 <= nowMs && nowMs - lastT <= intervalSec * 1000 * 3) {
-    live = await fetchCandlesFor(symbol, interval).catch(() => live);
+    const again = await fetchCandlesWithSource(symbol, interval).catch(() => null);
+    if (again) { live = again.candles; source = again.source; }
     nowMs = Date.now();
   }
   const htfs = htfSpec.map((spec, i) => htfSeriesFrom(spec.label, htfCandles[i] ?? [], TIMEFRAME_SEC[spec.interval], nowMs));
@@ -2840,10 +3197,39 @@ async function fetchPairAnalysis(symbol: SymbolId, interval: BinaryInterval): Pr
   const a = analyze(live, intervalSec, nowMs, htfs);
   const signalCandle = live[a.signalIndex];
   if (!signalCandle) throw new Error("Signal candle nahi mili. Dobara try karo.");
-  const forming = live[a.closedCount];
+  let forming = live[a.closedCount];
   const lastCandle = live[live.length - 1];
-  const stale = lastCandle ? nowMs - lastCandle.t > intervalSec * 1000 * 3 : false;
-  return { candles: live, a, nowMs, signalCandle, forming, stale, forex: isForex(symbol), source: sourceLabel(symbol), htfs, calendar, dxyCandles };
+  const tickAgeSec = metalTickAgeSec.get(symbol) ?? (isForex(symbol) ? (yahooTickAgeSec.get(FOREX_TICKERS[symbol]) ?? null) : null);
+  // Delayed feed (gold/silver/DXY, ~10 min) par chalti candle series mein
+  // hoti hi nahi — aakhri candle bhi band shuda hai. Azan ki hidayat:
+  // GENERATE par direction must. To maujooda candle ki jagah aakhri price
+  // wali ek khaali candle khari kar do; direction aakhri band candles se
+  // banti hai, darja KAMZOR aur warning saaf (binaryStateFor mein).
+  if (!forming && lastCandle && (tickAgeSec == null || tickAgeSec < 3600)
+      && nowMs - lastCandle.t < Math.max(15 * 60_000, intervalSec * 1000 * 2 + 15 * 60_000)) {
+    forming = {
+      t: Math.floor(nowMs / (intervalSec * 1000)) * intervalSec * 1000,
+      o: lastCandle.c, h: lastCandle.c, l: lastCandle.c, c: lastCandle.c, v: 0,
+    };
+    const withForming = [...live.slice(0, a.closedCount), forming];
+    a.provisional = exhaustionAt(withForming, computeIndicators(withForming), a.closedCount, adxSeries(withForming));
+    live = withForming;
+  }
+  // Tick 3 minute se purana ho to price asal market se peeche hai — gold,
+  // silver aur DXY ki Yahoo feed hamesha ~10 minute delayed rehti hai
+  // (22 Dec 2026 live naapa). Aisi price par binary signal ghalat hoga,
+  // is liye stale mana jayega chahe candle ka open time fresh lage.
+  const delayedFeed = tickAgeSec != null && tickAgeSec > 180;
+  // Delayed feed par aakhri candle ka time purana hoga hi — wo band market
+  // nahi hai jab tak tick ek ghantay se kam purana hai.
+  const marketClosed = delayedFeed && (tickAgeSec ?? 0) < 3600
+    ? false
+    : lastCandle ? nowMs - lastCandle.t > Math.max(intervalSec * 1000 * 3, 15 * 60_000) : true;
+  const stale = delayedFeed || marketClosed;
+  // DXY bhi delayed hai: us ki purani features model ko dena ghalat hai,
+  // NaN (training mein weekend par tha) us se behtar hai.
+  const dxyFresh = (yahooTickAgeSec.get(FOREX_TICKERS.DXY) ?? 0) <= 180;
+  return { candles: live, a, nowMs, signalCandle, forming, stale, delayedFeed, marketClosed, tickAgeSec, forex: isForex(symbol), source, htfs, calendar, dxyCandles: dxyFresh ? dxyCandles : null };
 }
 
 /**
@@ -2861,10 +3247,10 @@ function binaryStateFor(args: {
   const { symbol, interval, pair } = args;
   const intervalSec = TIMEFRAME_SEC[interval];
   const { a, candles, nowMs } = pair;
-  const khaali = { tier: null, tierStats: null, setupKind: null, rank: null, infoOnly: symbol === "DXY" } as const;
+  const khaali = { tier: null, tierStats: null, setupKind: null, rank: null, infoOnly: symbol === "DXY", mtg: null } as const;
   const iso = (ms: number) => new Date(ms).toISOString();
 
-  if (pair.stale || (!pair.forming && args.phase === "generate")) {
+  if (pair.marketClosed || (!pair.forming && args.phase === "generate")) {
     const ex = exhaustionAt(candles.slice(0, a.closedCount), a.ind, a.signalIndex, a.adx);
     return {
       state: "NO_TRADE", direction: null, strength: null, score: ex?.score ?? 0, ...khaali,
@@ -2910,6 +3296,7 @@ function binaryStateFor(args: {
     const d = decideBinary({
       symbol, interval, candleTimeMs: candle.t, intervalSec, htfs: pair.htfs,
       exhaustion: ex, newsBlock: news.block, newsWarning: news.warning,
+      feedWarning: pair.delayedFeed ? `Is pair ki free feed ${Math.round((pair.tickAgeSec ?? 600) / 60)} minute delayed hai — price asal market se peeche hai. Direction sirf maloomat ke liye hai, sab se kamzor darja, is par trade mat lo. BTC ya forex pair par feed fresh hai.` : null,
       model: assessMl({ symbol, interval, intervalSec, candles: candles.slice(0, idx + 1), dxyCandles: pair.dxyCandles }),
     });
     const lateBySeconds = Math.max(0, Math.round((nowMs - entryMs) / 1000));
@@ -2951,7 +3338,8 @@ function binaryStateFor(args: {
   const model = assessMl({ symbol, interval, intervalSec, candles: candles.slice(0, a.closedCount + 1), dxyCandles: pair.dxyCandles });
   const d = decideBinary({
     symbol, interval, candleTimeMs: forming.t, intervalSec, htfs: pair.htfs,
-    exhaustion: ex, newsBlock: news.block, newsWarning: news.warning, model,
+    exhaustion: ex, newsBlock: news.block, newsWarning: news.warning,
+      feedWarning: pair.delayedFeed ? `Is pair ki free feed ${Math.round((pair.tickAgeSec ?? 600) / 60)} minute delayed hai — price asal market se peeche hai. Direction sirf maloomat ke liye hai, sab se kamzor darja, is par trade mat lo. BTC ya forex pair par feed fresh hai.` : null, model,
   });
   const timing = {
     candleTime: iso(forming.t), confirmAt: iso(confirmMs), entryAt: iso(confirmMs),
@@ -3434,7 +3822,7 @@ export const Actions = {
         });
         // The log must never take the signal down with it.
         let log: GetSignalResponse["log"] = [];
-        let logStats: GetSignalResponse["logStats"] = { total: 0, wins: 0, losses: 0, pending: 0, winPct: null };
+        let logStats: GetSignalResponse["logStats"] = { total: 0, wins: 0, losses: 0, pending: 0, winPct: null, winPct7d: null, n7d: 0, winPct30d: null, n30d: 0, losingStreak: 0 };
         try {
           await recordSignal(args.symbol, args.interval, intervalSec, candles, binary, nowMs);
           ({ log, logStats } = await loadLog(args.symbol, args.interval));
@@ -3800,7 +4188,7 @@ export const Actions = {
           forecast: e.forecast, previous: e.previous, actual: e.actual,
           released: e.timeMs <= nowMs,
           ruleNote: eventRule(e.title).note,
-          affectedPairs: SYMBOLS.filter((s) => (PAIR_CURRENCIES[s] ?? []).includes(e.currency)),
+          affectedPairs: SYMBOLS.filter((s) => (PAIR_CURRENCIES[s] ?? []).includes(e.currency) || NEWS_IMPACT_ASSETS.includes(s as SymbolId)),
           mainPairs: [...mainPairs],
           blackoutNote: e.impact === "high"
             ? "High impact: aam panel is ke 10 minute pehle se 10 minute baad tak is currency ke pairs par NO TRADE dega."
@@ -3861,7 +4249,7 @@ export const Actions = {
             forecast: event.forecast, previous: event.previous, actual: event.actual,
             released: event.timeMs <= nowMs,
             ruleNote: eventRule(event.title).note,
-            affectedPairs: SYMBOLS.filter((s) => (PAIR_CURRENCIES[s] ?? []).includes(event.currency)),
+            affectedPairs: SYMBOLS.filter((s) => (PAIR_CURRENCIES[s] ?? []).includes(event.currency) || NEWS_IMPACT_ASSETS.includes(s as SymbolId)),
             mainPairs: [...(MAIN_NEWS_PAIRS[event.currency] ?? [])],
             blackoutNote: event.impact === "high"
               ? "High impact: aam panel is ke 10 minute pehle se 10 minute baad tak NO TRADE dega."
@@ -3875,4 +4263,4 @@ export const Actions = {
 };
 
 /** Backtest/fixture access only — the Netlify route exposes Actions, not this. */
-export const __internalsForBacktest = { newsPairSignals, decideBinary, exhaustionAt, surpriseOf, eventRule, parseNewsValue, SIGNAL_RULES, assessMl, RESEARCH_BACKTEST, fetchCandlesFor, forexPlanFromCandles, TIMEFRAMES, TIMEFRAME_SEC, FOREX_BACKTEST_NOTES };
+export const __internalsForBacktest = { newsPairSignals, decideBinary, exhaustionAt, surpriseOf, eventRule, parseNewsValue, SIGNAL_RULES, assessMl, RESEARCH_BACKTEST, fetchCandlesFor, fetchCandlesWithSource, forexPlanFromCandles, TIMEFRAMES, TIMEFRAME_SEC, FOREX_BACKTEST_NOTES };
